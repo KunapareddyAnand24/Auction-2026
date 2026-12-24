@@ -6,7 +6,7 @@ import AuctionDashboard from './components/AuctionDashboard';
 import ResultsPage from './components/ResultsPage';
 import ModeSelector from './components/ModeSelector';
 import ComputerAuction from './components/ComputerAuction';
-import TransferWindow from './components/TransferWindow';
+import UnsoldAuction from './components/UnsoldAuction';
 import UserProfile from './components/UserProfile';
 import GameRules from './components/GameRules';
 import AdminDashboard from './components/AdminDashboard';
@@ -481,16 +481,12 @@ class App extends Component {
           if (this.state.view === 'room') {
             this.setState({ view: 'auction' });
           }
-        } else if (data.status === 'transfer') {
-          if (this.state.view === 'auction') {
-            this.setState({ view: 'transfer' });
+        } else if (data.status === 'unsoldAuction' || data.status === 'transfer') {
+          if (this.state.view === 'auction' || this.state.view === 'room') {
+            this.setState({ view: 'unsoldAuction' });
           }
-        } else if (data.status === 'selection') {
-          if (this.state.view === 'transfer') {
-            this.setState({ view: 'selection' });
-          }
-        } else if (data.status === 'finished') {
-          if (this.state.view === 'selection' || this.state.view === 'auction') {
+        } else if (data.status === 'selection' || data.status === 'finished') {
+          if (this.state.view === 'unsoldAuction' || this.state.view === 'auction' || this.state.view === 'selection') {
             this.setState({ view: 'results' });
             this.clearSession();
           }
@@ -612,10 +608,10 @@ class App extends Component {
       const status = roomData.status;
       if (status === 'active' || status === 'waiting') {
         this.setState({ view: 'auction' });
-      } else if (status === 'transfer') {
-        this.setState({ view: 'transfer' });
-      } else if (status === 'selection') {
-        this.setState({ view: 'selection' });
+      } else if (status === 'unsoldAuction' || status === 'transfer') {
+        this.setState({ view: 'unsoldAuction' });
+      } else if (status === 'selection' || status === 'finished') {
+        this.setState({ view: 'results' });
       } else {
         this.setState({ view: 'auction' });
       }
@@ -654,6 +650,7 @@ class App extends Component {
       case 'room':
         return (
           <RoomPage
+            userName={this.state.user}
             setView={this.setView}
             setRoomCode={this.setRoomCode}
             setTeams={this.setTeams}
@@ -693,25 +690,28 @@ class App extends Component {
             setView={this.setView}
           />
         );
-      case 'transfer':
+      case 'unsoldAuction':
         return (
-          <TransferWindow
+          <UnsoldAuction
             roomCode={roomCode}
+            teams={teams}
             myTeamId={this.state.myTeamId}
+            isHost={this.state.isHost}
+            setTeams={this.setTeams}
             setView={this.setView}
           />
         );
       case 'selection':
+      case 'results':
         return (
           <ResultsPage
             roomCode={roomCode}
             teams={teams}
             myTeamId={this.state.myTeamId}
+            isHost={this.state.isHost}
             setView={this.setView}
           />
         );
-      case 'results':
-        return <ResultsPage roomCode={roomCode} teams={teams} myTeamId={this.state.myTeamId} setView={this.setView} />;
       case 'rules':
         return <GameRules setView={this.setView} />;
       case 'admin':

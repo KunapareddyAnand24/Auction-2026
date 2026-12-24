@@ -2,6 +2,7 @@
 import { db, firestore } from '../firebase';
 import { ref, onValue, off } from 'firebase/database';
 import { collection, getDocs, query, orderBy, deleteDoc, doc } from 'firebase/firestore';
+import { exportAllTeamsExcel } from '../utils/excelExport';
 
 class AdminDashboard extends Component {
     state = {
@@ -22,8 +23,10 @@ class AdminDashboard extends Component {
     }
 
     componentWillUnmount() {
-        const roomsRef = ref(db, 'rooms');
-        off(roomsRef);
+        if (db) {
+            const roomsRef = ref(db, 'rooms');
+            off(roomsRef);
+        }
     }
 
     fetchData = async () => {
@@ -198,9 +201,17 @@ class AdminDashboard extends Component {
                                         </div>
                                         <div className="text-xs text-secondary mb-1">Created: <span className="text-white">{new Date(r.createdAt).toLocaleString()}</span></div>
                                         <div className="text-xs text-secondary mb-1">Registered Teams: <span className="text-white">{r.teams ? r.teams.length : 0} / {r.maxAllowedTeams || r.maxPlayers || '?'}</span></div>
-                                        <div className="text-xs text-accent mt-2 line-clamp-1">
+                                        <div className="text-xs text-accent mt-2 line-clamp-1 mb-3">
                                             Teams: {r.teams ? r.teams.map(t => t.name).join(', ') : 'None'}
                                         </div>
+                                        {r.teams && r.teams.length > 0 && (
+                                            <button
+                                                className="btn btn-outline text-xs py-1 px-3"
+                                                onClick={() => exportAllTeamsExcel(r.teams, r.id)}
+                                            >
+                                                Download All Teams Excel
+                                            </button>
+                                        )}
                                     </div>
                                 ))}
                             </div>

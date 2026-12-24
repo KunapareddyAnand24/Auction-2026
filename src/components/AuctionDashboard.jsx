@@ -3,6 +3,8 @@ import { createPortal } from 'react-dom';
 import { db } from '../firebase';
 import { ref, update, onValue, runTransaction, push } from 'firebase/database';
 import { PLAYER_SETS } from '../data/playersData';
+import { MAX_SQUAD_SIZE, STARTING_PURSE_CR, round2 } from '../utils/fantasyScoring';
+import { exportTeamExcel, exportAllTeamsExcel } from '../utils/excelExport';
 import VoiceChat from './VoiceChat';
 
 class ChatBox extends Component {
@@ -107,6 +109,7 @@ class AuctionDashboard extends Component {
         };
         this.timerInterval = null;
         this.celebrationTimeout = null;
+        this.offsetListener = null;
         this.roomRef = db && this.props.roomCode ? ref(db, `rooms/${this.props.roomCode}`) : null;
     }
 
@@ -120,7 +123,7 @@ class AuctionDashboard extends Component {
 
     listenToServerOffset = () => {
         const offsetRef = ref(db, '.info/serverTimeOffset');
-        onValue(offsetRef, (snap) => this.setState({ serverTimeOffset: snap.val() || 0 }));
+        this.offsetListener = onValue(offsetRef, (snap) => this.setState({ serverTimeOffset: snap.val() || 0 }));
     };
 
     componentDidUpdate(prevProps, prevState) {
@@ -141,7 +144,9 @@ class AuctionDashboard extends Component {
 
     componentWillUnmount() {
         clearInterval(this.timerInterval);
+        clearTimeout(this.celebrationTimeout);
         if (this.roomListener) this.roomListener();
+        if (this.offsetListener) this.offsetListener();
     }
 
     listenToRoom = () => {
@@ -318,54 +323,77 @@ class AuctionDashboard extends Component {
         if (!roomData || localTimer <= 0 || roomData.paused) return;
 
         const player = this.props.players[roomData.currentPlayerIndex];
-        
+        if (!player) return;
+
         try {
             if (!db || !this.roomRef) { alert('Firebase is not configured properly.'); return; }
-            
-            // To guarantee instant robust updates without the strict and heavy payload limits of full-node transactions,
-            // we use update() for the specific fields. 
-            if (roomData.status !== 'active' || roomData.paused) return;
-
-            const effectiveBase = roomData.reAuctionBasePrice || player.basePrice;
-            const currentBid = roomData.currentBid || effectiveBase;
-            const newBid = roomData.highestBidderId ? currentBid + 0.25 : currentBid;
-
-            // Only allow if new bid is greater than or equal to current bid and team has purse
-            if (newBid < currentBid || team.purse < newBid) return;
 
             const bidTime = Date.now() + (serverTimeOffset || 0);
-            let newEndTime = roomData.endTime;
-            const rem = Math.max(0, Math.floor((newEndTime - bidTime) / 1000));
-            
-            // Add 5 seconds if remaining time is <= 5 seconds, up to max
-            if (rem <= 5) newEndTime = bidTime + (rem + 5) * 1000;
+            let rejectedReason = null;
 
-            const updates = {
-                currentBid: Math.round(newBid * 100) / 100,
-                highestBidderId: team.id,
-                highestBidderName: team.name,
-                endTime: newEndTime,
-                [`bidHistory/bid_${bidTime}`]: {
-                    teamName: team.name,
-                    amount: Math.round(newBid * 100) / 100,
-                    time: new Date().toLocaleTimeString()
+            const result = await runTransaction(this.roomRef, (current) => {
+                if (!current) return current;
+                if (current.status !== 'active' || current.paused) {
+                    rejectedReason = 'Bidding is paused or inactive.';
+                    return;
                 }
-            };
-            
-            await update(this.roomRef, updates);
+                const curTeam = (current.teams || []).find(t => String(t.id) === String(team.id));
+                if (!curTeam) return;
+                if ((curTeam.players || []).length >= MAX_SQUAD_SIZE) {
+                    rejectedReason = 'Maximum squad size reached.';
+                    return;
+                }
+                const rested = current.restedTeams || [];
+                if (rested.includes(curTeam.id)) {
+                    rejectedReason = 'Your team is resting.';
+                    return;
+                }
+                if (String(current.highestBidderId) === String(curTeam.id)) {
+                    return;
+                }
+
+                const effectiveBase = Number(current.reAuctionBasePrice || player.basePrice || 0.25);
+                const curBid = Number(current.currentBid) || effectiveBase;
+                const newBid = current.highestBidderId ? round2(curBid + 0.25) : round2(curBid);
+
+                if (Number(curTeam.purse) < newBid) {
+                    rejectedReason = 'Insufficient remaining purse.';
+                    return;
+                }
+
+                const rem = Math.max(0, Math.floor(((current.endTime || bidTime) - bidTime) / 1000));
+                const newEndTime = rem <= 5 ? bidTime + (rem + 5) * 1000 : current.endTime;
+
+                current.currentBid = newBid;
+                current.highestBidderId = curTeam.id;
+                current.highestBidderName = curTeam.name;
+                current.endTime = newEndTime;
+                if (!current.bidHistory) current.bidHistory = {};
+                current.bidHistory[`bid_${bidTime}`] = {
+                    teamId: curTeam.id,
+                    teamName: curTeam.name,
+                    amount: newBid,
+                    time: new Date().toLocaleTimeString(),
+                };
+                return current;
+            });
+
+            if (!result.committed && rejectedReason) {
+                console.warn('Bid rejected:', rejectedReason);
+            }
         } catch (error) {
-            console.error('Bid update failed:', error);
+            console.error('Bid transaction failed:', error);
             alert('Failed to place bid. Please try again.');
         }
     };
 
     finishAuction = async () => {
         const { roomData } = this.state;
-        const teamsWithValidation = roomData.teams.map(t => ({
+        const teamsWithValidation = (roomData.teams || []).map(t => ({
             ...t,
             qualified: (t.players ? t.players.length : 0) >= 11
         }));
-        await update(this.roomRef, { status: 'transfer', teams: teamsWithValidation });
+        await update(this.roomRef, { status: 'unsoldAuction', teams: teamsWithValidation });
     };
 
     // Determine which set a player at the given index belongs to
@@ -438,12 +466,7 @@ class AuctionDashboard extends Component {
                 // Current set exhausted — move to next set
                 const nextSet = currentSet + 1;
                 if (nextSet > 4 || !Object.keys(PLAYER_SETS).map(Number).includes(nextSet)) {
-                    // All sets done — check for unsold players
-                    if (unsoldPlayers.length > 0 && !roomData.reAuctionDone) {
-                        await update(this.roomRef, { auctionRound: 're-auction' });
-                        this.startAuctionForPlayer(-1);
-                        return;
-                    }
+                    // All 4 sets from the permanent player list are done — launch dedicated Unsold Players Re-Auction
                     await this.finishAuction();
                     return;
                 }
@@ -497,12 +520,22 @@ class AuctionDashboard extends Component {
         const isSteal = bidderId && player.rating >= 80 && roomData.currentBid <= player.basePrice * 1.25;
 
         if (bidderId) {
-            const updatedTeams = roomData.teams.map(t => {
+            const alreadySold = roomData.teams.some(t =>
+                (t.players || []).some(p => String(p.id) === String(player.id) || p.name === player.name)
+            );
+            const updatedTeams = alreadySold ? roomData.teams : roomData.teams.map(t => {
                 if (t.id === bidderId) {
                     return {
                         ...t,
-                        purse: Math.round((t.purse - roomData.currentBid) * 100) / 100,
-                        players: [...(t.players || []), { ...player, soldPrice: roomData.currentBid }]
+                        purse: round2(t.purse - roomData.currentBid),
+                        players: [...(t.players || []), {
+                            ...player,
+                            soldPrice: round2(roomData.currentBid),
+                            soldTo: t.name,
+                            status: 'Sold',
+                            auctionStatus: 'Sold',
+                            auctionRound: 'main',
+                        }]
                     };
                 }
                 return t;
@@ -617,13 +650,22 @@ class AuctionDashboard extends Component {
                             <span className={`status-badge ${statusClass}`}>{statusLabel}</span>
                         </div>
                     )}
-                    <button 
-                        className="btn btn-outline border-accent text-accent py-1 px-4 text-xs font-bold whitespace-nowrap"
-                        onClick={() => this.setState({ showSquadModal: true })}
-                        title="View All Squads & Players"
-                    >
-                        👀 VIEW SQUADS
-                    </button>
+                    <div className="flex gap-2 items-center">
+                        <button
+                            className="btn btn-outline border-accent text-accent py-1 px-3 text-xs font-bold whitespace-nowrap"
+                            onClick={() => exportTeamExcel(teams, this.props.myTeamId, { roomCode: this.props.roomCode, startingPurse: STARTING_PURSE_CR })}
+                            title="Download My Team Excel"
+                        >
+                            EXPORT EXCEL
+                        </button>
+                        <button 
+                            className="btn btn-outline border-accent text-accent py-1 px-4 text-xs font-bold whitespace-nowrap"
+                            onClick={() => this.setState({ showSquadModal: true })}
+                            title="View All Squads & Players"
+                        >
+                            VIEW SQUADS
+                        </button>
+                    </div>
                 </div>
 
                 {/* ── Set Complete Banner ── */}
@@ -712,7 +754,23 @@ class AuctionDashboard extends Component {
                                 <h2 className="text-2xl font-black text-accent tracking-widest flex items-center gap-3">
                                      AUCTION OVERVIEW
                                 </h2>
-                                <button className="squad-modal-close" onClick={() => this.setState({ showSquadModal: false })}>✕</button>
+                                <div className="flex items-center gap-2">
+                                    <button
+                                        className="btn btn-outline text-xs py-1 px-3"
+                                        onClick={() => exportTeamExcel(teams, this.props.myTeamId, { roomCode: this.props.roomCode, startingPurse: STARTING_PURSE_CR })}
+                                    >
+                                        My Excel
+                                    </button>
+                                    {this.props.isHost && (
+                                        <button
+                                            className="btn btn-primary text-xs py-1 px-3"
+                                            onClick={() => exportAllTeamsExcel(teams, this.props.roomCode, { startingPurse: STARTING_PURSE_CR })}
+                                        >
+                                            All Teams Excel
+                                        </button>
+                                    )}
+                                    <button className="squad-modal-close" onClick={() => this.setState({ showSquadModal: false })}>✕</button>
+                                </div>
                             </div>
                             
                             <div className="squad-modal-content">
@@ -929,7 +987,7 @@ class AuctionDashboard extends Component {
                             <div className="mt-6 flex flex-col gap-3 items-center">
                                 {teams.map(team => {
                                     if (team.id !== this.props.myTeamId) return null;
-                                    const currentBidPrice = roomData.currentBid || player.basePrice;
+                                    const currentBidPrice = roomData.currentBid || effectiveBasePrice;
                                     const isInactive = this.isTeamInactive(team, currentBidPrice);
                                     const isSquadFull = team.players && team.players.length >= 18;
                                     const isHighestBidder = roomData.highestBidderId === team.id;
@@ -981,7 +1039,7 @@ class AuctionDashboard extends Component {
                                                         className={`btn rest-btn py-2 px-6 font-bold w-full max-w-[280px] mt-1 ${hasRested ? 'rest-btn--done' : ''}`}
                                                         onClick={() => this.handleRest(team)}
                                                         disabled={hasRested || isInactive}
-                                                        title={canRest ? 'Click to stop bidding and proceed to Transfer' : `Need ${11 - playerCount} more player(s) to REST`}
+                                                        title={canRest ? 'Click to stop bidding and proceed to Unsold Players Auction' : `Need ${11 - playerCount} more player(s) to REST`}
                                                     >
                                                         {hasRested ? '✅ RESTED — Waiting for others' : canRest ? `🛑 REST (${playerCount}/18 players)` : `🔒 REST (need ${11 - playerCount} more)`}
                                                     </button>

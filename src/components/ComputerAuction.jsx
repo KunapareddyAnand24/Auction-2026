@@ -1,63 +1,20 @@
 import React, { Component } from 'react';
 import { createPortal } from 'react-dom';
 import playersData from '../data/playersData';
+import { deduplicatePlayers, round2, MAX_SQUAD_SIZE, STARTING_PURSE_CR } from '../utils/fantasyScoring';
 
 const AI_TEAM_NAMES = ['Mumbai Indians', 'Delhi Capitals', 'Kolkata Knight Riders', 'Rajasthan Royals', 'Gujarat Titans', 'Lucknow Super Giants', 'Punjab Kings', 'Sunrisers Hyderabad'];
-
-// ─── Gemini AI Call ───────────────────────────────────────────────────────────
-const GEMINI_API_KEY = 'AIzaSyBybvX6YNxlzM6Br31s2Pi0wsqmnv2ILVw'; // Replace with your real key from aistudio.google.com
-const GEMINI_ENDPOINT = `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${GEMINI_API_KEY}`;
-
-async function askGeminiToBid({ playerName, role, rating, stats, currentBid, aiPurse, aiSquadCount, maxBid }) {
-  const prompt = `
-You are an expert IPL franchise manager AI. Decide whether to bid on this player.
-Player: ${playerName} (${role}) | Rating: ${rating}/100
-Current Bid: ${currentBid} Cr | Your Purse: ${aiPurse} Cr | Your Squad: ${aiSquadCount}/18
-Max you would pay: ${maxBid} Cr
-
-Should you bid? Reply ONLY with a valid raw JSON object. NO markdown, NO formatting. Example:
-{"bid": true, "reason": "Good value player"}
-`;
-
-  try {
-    const res = await fetch(GEMINI_ENDPOINT, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        contents: [{ parts: [{ text: prompt }] }],
-        generationConfig: { temperature: 0.1, maxOutputTokens: 60 }
-      })
-    });
-    if (!res.ok) return null;
-    const data = await res.json();
-    let text = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-    if (!text) return null;
-    text = text.replace(/```json/gi, '').replace(/```/g, '').trim();
-    if (text.startsWith('{') && text.endsWith('}')) {
-      return JSON.parse(text);
-    }
-    const jsonMatch = text.match(/\{[\s\S]*\}/);
-    if (jsonMatch) {
-      return JSON.parse(jsonMatch[0]);
-    }
-    return null;
-  } catch (e) {
-    return null; // fallback to heuristic
-  }
-}
 
 class ComputerAuction extends Component {
   constructor(props) {
     super(props);
 
     const aiTeamName = AI_TEAM_NAMES[Math.floor(Math.random() * AI_TEAM_NAMES.length)];
-    
-    const shuffled = [...playersData].sort(() => Math.random() - 0.5);
-    const pool = shuffled.slice(0, 50); 
+    const pool = [...deduplicatePlayers(playersData)].sort(() => Math.random() - 0.5);
 
     this.state = {
-      userTeam: { id: 1, name: props.userName || 'My Team', purse: 100, players: [] },
-      aiTeam: { id: 2, name: aiTeamName, purse: 100, players: [] },
+      userTeam: { id: 1, name: props.userName || 'My Team', ownerName: props.userName || 'You', purse: STARTING_PURSE_CR, players: [] },
+      aiTeam: { id: 2, name: aiTeamName, ownerName: 'AI Manager', purse: STARTING_PURSE_CR, players: [] },
       players: pool,
       soldPlayerNames: [],
       unsoldPlayerNames: [],
@@ -113,7 +70,7 @@ class ComputerAuction extends Component {
   };
 
   startNextAuction = () => {
-    const { userTeam, aiTeam, players, unsoldPlayersPool, auctionRound, reAuctionDone } = this.state;
+    const { userTeam, aiTeam, players, unsoldPlayersPool, auctionRound } = this.state;
 
     const isReAuction = auctionRound === 're-auction';
 
@@ -162,12 +119,6 @@ class ComputerAuction extends Component {
 
     const nextIndex = this.getNextPlayerIndex();
     if (nextIndex === -1) {
-      if (unsoldPlayersPool.length > 0 && !reAuctionDone) {
-        this.setState({ auctionRound: 're-auction' }, () => {
-          this.startNextAuction();
-        });
-        return;
-      }
       this.computeAuctionStats();
       this.setState({ status: 'finished' });
       return;
@@ -235,44 +186,33 @@ class ComputerAuction extends Component {
     if (highestBidderId === aiTeam.id) return;
 
     const player = players[currentPlayerIndex];
-    const increment = 1;
-    const newBid = highestBidderId ? currentBid + increment : currentBid;
+    const effectiveRating = player.rating || 75;
+    const increment = 0.25;
+    const newBid = round2(highestBidderId ? currentBid + increment : currentBid);
 
     const aiPlayersCount = aiTeam.players ? aiTeam.players.length : 0;
-    if (aiPlayersCount >= 18) return;
+    if (aiPlayersCount >= MAX_SQUAD_SIZE) return;
     if (aiTeam.purse < newBid) return;
 
     this.setState({ aiThinking: true, aiThinkingText: ' AI is calculating bid...' });
 
-    // The AI's maximum limit for a player is based on their rating and AI's current purse.
-    // Highly rated players get a bigger multiplier.
-    const ratingMultiplier = player.rating >= 90 ? 2.5 : (player.rating >= 80 ? 1.5 : (player.rating >= 70 ? 1.0 : 0.6));
-    let maxWillingPrice = Math.floor(player.basePrice * ratingMultiplier);
+    const ratingMultiplier = effectiveRating >= 90 ? 12 : (effectiveRating >= 80 ? 8 : (effectiveRating >= 70 ? 5 : 3));
+    let maxWillingPrice = round2(player.basePrice * ratingMultiplier);
 
-    // If AI has a lot of money and the player is top tier, it might push even higher
-    if (aiTeam.purse > 50 && player.rating >= 85) {
-        maxWillingPrice += 3;
+    if (aiTeam.purse > 50 && effectiveRating >= 85) {
+      maxWillingPrice = round2(maxWillingPrice + 2);
     }
 
     let shouldBid = false;
-
     if (newBid > maxWillingPrice) {
-      // AI won't overpay its max limit
       shouldBid = false;
     } else if (newBid <= maxWillingPrice * 0.7) {
-      // AI bids 100% of the time if it's very cheap compared to its max
       shouldBid = true;
     } else {
-      // AI occasionally hesitates when getting close to its limit
-      shouldBid = Math.random() <= 0.8; // 80% chance to keep bidding
+      shouldBid = Math.random() <= 0.8;
     }
 
     if (!shouldBid) {
-      this.setState({ aiThinking: false });
-      return; 
-    }
-
-    if (newBid > maxWillingPrice && shouldBid === null) {
       this.setState({ aiThinking: false });
       return;
     }
@@ -313,8 +253,8 @@ class ComputerAuction extends Component {
     if (status !== 'active' || timer <= 0 || paused) return;
     if (highestBidderId === userTeam.id) return;
 
-    const increment = 1;
-    const newBid = highestBidderId ? currentBid + increment : currentBid;
+    const increment = 0.25;
+    const newBid = round2(highestBidderId ? currentBid + increment : currentBid);
 
     if (this.isTeamInactive(userTeam, newBid)) {
       if (userTeam.players && userTeam.players.length >= 18) {
@@ -367,7 +307,7 @@ class ComputerAuction extends Component {
   };
 
   handleSold = () => {
-    const { highestBidderId, currentBid, players, currentPlayerIndex, soldPlayerNames, soldTimeline } = this.state;
+    const { highestBidderId, currentBid, players, currentPlayerIndex } = this.state;
     const player = players[currentPlayerIndex];
 
     clearInterval(this.timerInterval);
@@ -392,8 +332,8 @@ class ComputerAuction extends Component {
         return {
           [teamKey]: {
             ...team,
-            purse: team.purse - currentBid,
-            players: [...(team.players || []), { ...player, soldPrice: currentBid }],
+            purse: round2(team.purse - currentBid),
+            players: [...(team.players || []), { ...player, soldPrice: round2(currentBid), soldTo: team.name, status: 'Sold', auctionStatus: 'Sold', auctionRound: 'main' }],
           },
           soldPlayerNames: [...prev.soldPlayerNames, player.name],
           soldTimeline: [newTimelineEntry, ...prev.soldTimeline],
@@ -517,12 +457,16 @@ class ComputerAuction extends Component {
             <button className="btn btn-primary px-10 py-4 text-lg font-black tracking-widest shadow-lg shadow-accent/20" onClick={() => {
                 this.props.setTeams([userTeam, aiTeam]);
                 this.props.setMyTeamId(userTeam.id);
-                this.props.setView('selection');
+                this.props.setView('unsoldAuction');
             }}>
-               PROCEED TO MATCH SIMULATION
+               PROCEED TO UNSOLD PLAYERS AUCTION
             </button>
-            <button className="btn btn-outline px-10 py-4 text-lg" onClick={() => this.props.setView('modeSelect')}>
-              Return to Menu
+            <button className="btn btn-outline px-10 py-4 text-lg" onClick={() => {
+                this.props.setTeams([userTeam, aiTeam]);
+                this.props.setMyTeamId(userTeam.id);
+                this.props.setView('results');
+            }}>
+              Skip to Fantasy Leaderboard
             </button>
           </div>
         </div>
@@ -704,7 +648,8 @@ class ComputerAuction extends Component {
             <div className="mt-10 flex flex-col gap-4 items-center">
               {(() => {
                 const currentBidPrice = currentBid || players[currentPlayerIndex].basePrice;
-                const userInactive = this.isTeamInactive(userTeam, currentBidPrice);
+                const nextUserBid = round2(highestBidderId ? currentBidPrice + 0.25 : currentBidPrice);
+                const userInactive = this.isTeamInactive(userTeam, nextUserBid);
                 const isSquadFull = userTeam.players && userTeam.players.length >= 18;
                 const isPaused = this.state.paused;
 
@@ -721,7 +666,7 @@ class ComputerAuction extends Component {
                           ? 'PURSE EXHAUSTED'
                           : isUserLeading
                             ? `✓ LEADING: ${userTeam.name.toUpperCase()}`
-                            : `BID ${currentBidPrice} Cr`}
+                            : `BID ₹${nextUserBid.toFixed(2)} Cr`}
                     </button>
 
                     {status === 'active' && !isPaused && (

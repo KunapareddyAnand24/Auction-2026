@@ -70,26 +70,26 @@ const AUCTION_RULES = [
   {
     num: '3',
     color: '#22c55e',
-    title: 'Sets & Re-Auction',
-    desc: 'Players are auctioned in Sets (Batsmen → WK → All-rounders → Bowlers). Unsold players come back in a Re-Auction at 50% base price.',
+    title: 'Permanent List & Unsold Re-Auction',
+    desc: 'All 205 permanent Marquee players (₹25L base price) are auctioned by set. Once complete, eligible teams enter a separate Unsold Players Re-Auction.',
   },
   {
     num: '4',
     color: '#a855f7',
     title: 'REST System',
-    desc: 'Once you have 11+ players, you can REST to stop bidding safely. When all teams REST, the auction ends.',
+    desc: 'Once you have 11+ players, you can REST to stop bidding safely. When all teams REST, the auction moves to the Unsold Players Auction.',
   },
   {
     num: '5',
     color: '#f97316',
-    title: 'Playing XI & Impact Player',
-    desc: 'After the auction, each team selects 11 players for the Playing XI and 1 Impact Player. Fantasy scores are calculated to determine the winner.',
+    title: 'Automatic Fantasy Scoring',
+    desc: 'After the Unsold Players Auction ends, Fantasy Scores are calculated automatically from stored player stats across both Sold and Re-Auctioned players.',
   },
   {
     num: '6',
     color: '#ec4899',
-    title: 'Winner Determination',
-    desc: 'Fantasy points are totalled per team based on player career stats. The team with the highest total fantasy score wins the APL Trophy!',
+    title: 'Leaderboard & Excel Reports',
+    desc: 'Teams are ranked highest to lowest on the Fantasy Leaderboard. Every owner can download their Excel (.xlsx) report, and Admins can export all teams.',
   },
 ];
 
@@ -142,7 +142,7 @@ class ModeSelector extends Component {
           {/* Top Scroll hint as requested */}
           <div style={{ marginBottom: '2rem', textAlign: 'center', opacity: 0.7 }} className="animate-fade-in">
             <div style={{ fontSize: '0.75rem', letterSpacing: '0.2em', textTransform: 'uppercase', color: '#d4af37', fontWeight: 'bold', marginBottom: '8px' }}>Essential Info</div>
-            <div style={{ fontSize: '0.85rem', letterSpacing: '0.1em', textTransform: 'uppercase', color: '#888', display: 'flex', itemsCenter: 'center', gap: '8px', justifyContent: 'center' }}>
+            <div style={{ fontSize: '0.85rem', letterSpacing: '0.1em', textTransform: 'uppercase', color: '#888', display: 'flex', alignItems: 'center', gap: '8px', justifyContent: 'center' }}>
               SCROLL FOR RULES & POINTS <span style={{ animation: 'bounce 1.5s infinite' }}>↓</span>
             </div>
           </div>

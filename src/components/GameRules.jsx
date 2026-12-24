@@ -25,8 +25,8 @@ class GameRules extends Component {
                         <div className="flex gap-4 items-start">
                             <div className="w-10 h-10 rounded-full bg-success flex items-center justify-center font-bold text-xl text-dark flex-shrink-0">3</div>
                             <div>
-                                <h3 className="text-lg font-bold text-white mb-1">AI Match Prediction</h3>
-                                <p className="text-secondary text-sm">After the auction, you must select your <strong>Playing XI (11) + 1 Impact Player</strong>. Our AI evaluates your squad's balance, batting depth, bowling economy, and strike rates to declare the winner.</p>
+                                <h3 className="text-lg font-bold text-white mb-1">Unsold Players Re-Auction &amp; Final Leaderboard</h3>
+                                <p className="text-secondary text-sm">After all players from the permanent master list are auctioned, eligible teams can enter the <strong>Unsold Players Re-Auction</strong>. Once finished, Fantasy Scores, rankings, and Excel (.xlsx) reports are generated automatically!</p>
                             </div>
                         </div>
                     </div>
