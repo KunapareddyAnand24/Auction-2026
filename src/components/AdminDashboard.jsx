@@ -3,6 +3,7 @@ import { db, firestore } from '../firebase';
 import { ref, onValue, off } from 'firebase/database';
 import { collection, getDocs, query, orderBy, deleteDoc, doc } from 'firebase/firestore';
 import { exportAllTeamsExcel } from '../utils/excelExport';
+import { getRoomConfig } from '../utils/auctionHelpers';
 
 class AdminDashboard extends Component {
     state = {
@@ -157,7 +158,7 @@ class AdminDashboard extends Component {
                             <div style={{ background: 'rgba(212,175,55,0.15)', border: '1px solid rgba(212,175,55,0.3)', borderRadius: '12px', padding: '12px 20px' }}>
                                 <div style={{ fontSize: '0.7rem', color: '#888', marginBottom: '2px' }}>Player</div>
                                 <div style={{ fontWeight: 900, fontSize: '1.1rem', color: '#fff' }}>{allTimeBid.playerName}</div>
-                                <div style={{ fontSize: '0.75rem', color: '#aaa' }}>{allTimeBid.role} • ⭐ {allTimeBid.rating}</div>
+                                <div style={{ fontSize: '0.75rem', color: '#A3AAB8' }}>{allTimeBid.role} · Rating {allTimeBid.rating}</div>
                             </div>
                             <div style={{ fontSize: '1.5rem', color: '#d4af37' }}>→</div>
                             <div style={{ background: 'rgba(34,197,94,0.1)', border: '1px solid rgba(34,197,94,0.3)', borderRadius: '12px', padding: '12px 20px' }}>
@@ -200,20 +201,25 @@ class AdminDashboard extends Component {
                                             </span>
                                         </div>
                                         <div className="text-xs text-secondary mb-1">Created: <span className="text-white">{new Date(r.createdAt).toLocaleString()}</span></div>
-                                        <div className="text-xs text-secondary mb-1">Registered Teams: <span className="text-white">{r.teams ? r.teams.length : 0} / {r.maxAllowedTeams || r.maxPlayers || '?'}</span></div>
+                                        <div className="text-xs text-secondary mb-1">Registered Teams: <span className="text-white">{r.teams ? r.teams.length : 0} / {r.maxAllowedTeams || '?'}</span></div>
+                                        <div className="text-xs text-secondary mb-1">Config: <span className="text-accent">₹{getRoomConfig(r).initialPurse} Cr purse · Squad {getRoomConfig(r).minSquadSize}–{getRoomConfig(r).maxSquadSize}</span></div>
                                         <div className="text-xs text-accent mt-2 line-clamp-1 mb-3">
                                             Teams: {r.teams ? r.teams.map(t => t.name).join(', ') : 'None'}
                                         </div>
                                         {r.teams && r.teams.length > 0 && (
                                             <button
                                                 className="btn btn-outline text-xs py-1 px-3"
-                                                onClick={() =>
+                                                onClick={() => {
+                                                    const cfg = getRoomConfig(r);
                                                     exportAllTeamsExcel(r.teams, r.id, {
+                                                        startingPurse: cfg.initialPurse,
+                                                        maxSquadSize: cfg.maxSquadSize,
+                                                        minSquadSize: cfg.minSquadSize,
                                                         playersPool: r.playersPool || [],
                                                         unsoldPlayers: r.unsoldPlayers || [],
                                                         customStatsMap: r.customPlayerStats || null,
-                                                    })
-                                                }
+                                                    });
+                                                }}
                                             >
                                                 Download Complete Admin Excel
                                             </button>

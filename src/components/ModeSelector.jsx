@@ -3,8 +3,7 @@ import React, { Component } from 'react';
 const FANTASY_RULES = [
   {
     category: 'BATTING',
-    icon: '🏏',
-    color: '#d4af37',
+    color: '#D4AF55',
     rules: [
       { label: 'Run', points: '+1' },
       { label: 'Boundary (4)', points: '+1' },
@@ -22,8 +21,7 @@ const FANTASY_RULES = [
   },
   {
     category: 'BOWLING',
-    icon: '⚾',
-    color: '#4fc3f7',
+    color: '#5A9BD5',
     rules: [
       { label: 'Wicket (excl. run-out)', points: '+20' },
       { label: 'Maiden Over', points: '+12' },
@@ -43,8 +41,7 @@ const FANTASY_RULES = [
   },
   {
     category: 'FIELDING',
-    icon: '🛡️',
-    color: '#22c55e',
+    color: '#20B982',
     rules: [
       { label: 'Catch', points: '+8' },
       { label: '3+ Catches Bonus', points: '+4' },
@@ -59,7 +56,7 @@ const AUCTION_RULES = [
     num: '1',
     color: '#d4af37',
     title: 'Squad & Purse',
-    desc: 'Each franchise starts with ₹100 Cr to build a maximum squad of 18 players. Running out of purse means no more bidding!',
+    desc: 'Room Creator selects initial purse (₹100 / ₹120 / ₹150 Cr) and max squad (15 / 18 / 20 / 25 players). Minimum compulsory squad is always 15 players.',
   },
   {
     num: '2',
@@ -75,9 +72,9 @@ const AUCTION_RULES = [
   },
   {
     num: '4',
-    color: '#a855f7',
-    title: 'REST System',
-    desc: 'Once you have 11+ players, you can REST to stop bidding safely. When all teams REST, the auction moves to the Unsold Players Auction.',
+    color: '#D4AF55',
+    title: 'Squad Confirmation',
+    desc: 'Once the main and unsold re-auction rounds finish, the administrator confirms all final squads to lock the session.',
   },
   {
     num: '5',
@@ -100,26 +97,23 @@ class ModeSelector extends Component {
     const modes = [
       {
         key: 'computer',
-        icon: '',
         title: 'VS Computer',
-        desc: 'Challenge the Gemini AI in a solo auction. Build your dream squad against an intelligent computer opponent.',
+        desc: 'Challenge the AI opponent in a solo auction and assemble a balanced franchise squad.',
         badge: 'Solo Mode',
         badgeClass: 'mode-card-badge--solo',
       },
       {
         key: 'multiplayer',
-        icon: '👥',
-        title: 'VS Custom Player',
-        desc: 'Create or join a room with friends. Play across devices on the same lobby in real-time.',
-        badge: 'Multiplayer',
+        title: 'Multiplayer Room',
+        desc: 'Create or join a private auction room across devices with live bidding, stats, and spectator mode.',
+        badge: 'Real-Time',
         badgeClass: 'mode-card-badge--multi',
       },
       {
         key: 'quick',
-        icon: '⚡',
         title: 'Quick Auction',
-        desc: 'Jump straight into an auction with default 2-team setup. Fast and fun — no setup needed.',
-        badge: 'Instant Play',
+        desc: 'Start an instant two-team simulation with default settings and no room configuration.',
+        badge: 'Instant',
         badgeClass: 'mode-card-badge--quick',
       },
     ];
@@ -161,7 +155,6 @@ class ModeSelector extends Component {
                 className="mode-card"
                 onClick={() => handleSelect(mode.key)}
               >
-                <span className="mode-card-icon">{mode.icon}</span>
                 <div className="mode-card-title">{mode.title}</div>
                 <div className="mode-card-desc">{mode.desc}</div>
                 <span className={`mode-card-badge ${mode.badgeClass}`}>
@@ -177,19 +170,18 @@ class ModeSelector extends Component {
                 if (hasActiveSession && onContinueGame) {
                   onContinueGame();
                 } else if (!hasActiveSession) {
-                  alert('No active game session found. Start a new game first!');
+                  alert('No active game session found. Start a new game first.');
                 }
               }}
             >
-              <span className="mode-card-icon">🔄</span>
-              <div className="mode-card-title">Continue Game</div>
+              <div className="mode-card-title">Continue Session</div>
               <div className="mode-card-desc">
                 {hasActiveSession
-                  ? 'Rejoin your ongoing auction. Resume right where you left off.'
-                  : 'No active session detected. Start a new game to enable this option.'}
+                  ? 'Rejoin your ongoing auction room and resume with live server synchronization.'
+                  : 'No active session detected. Start a new auction to enable resume.'}
               </div>
               <span className={`mode-card-badge mode-card-badge--continue ${hasActiveSession ? '' : 'mode-card-badge--inactive'}`}>
-                {hasActiveSession ? '● Session Active' : '○ No Session'}
+                {hasActiveSession ? 'Session Active' : 'No Session'}
               </span>
             </div>
           </div>
@@ -202,8 +194,8 @@ class ModeSelector extends Component {
 
             {/* Auction Rules */}
             <div style={{ marginBottom: '4rem' }}>
-              <h2 className="text-2xl md:text-3xl font-black text-center mb-8 bg-gradient-to-r from-accent to-secondary bg-clip-text text-transparent uppercase tracking-wider">
-                🏟 AUCTION RULES
+              <h2 className="text-2xl font-extrabold text-center mb-8 uppercase tracking-wider text-primary">
+                Auction Rules
               </h2>
               <div style={{ display: 'grid', gap: '1rem', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))' }}>
                 {AUCTION_RULES.map(rule => (
@@ -228,12 +220,8 @@ class ModeSelector extends Component {
 
             {/* Fantasy Points Tables */}
             <div>
-              <h2 style={{
-                fontSize: '2rem', fontWeight: 900, textAlign: 'center', marginBottom: '0.5rem',
-                background: 'linear-gradient(135deg, #22c55e, #d4af37)',
-                WebkitBackgroundClip: 'text', WebkitTextFillColor: 'transparent'
-              }}>
-                ⭐ HOW FANTASY POINTS WORK
+              <h2 className="text-2xl font-extrabold text-center mb-2 uppercase tracking-wider text-primary">
+                Fantasy Scoring System
               </h2>
               <p style={{ textAlign: 'center', color: '#888', fontSize: '0.85rem', marginBottom: '2rem' }}>
                 After the auction, select your Playing XI &amp; 1 Impact Player. Points are calculated from career stats to determine the winner.
@@ -242,9 +230,8 @@ class ModeSelector extends Component {
               <div style={{ display: 'grid', gap: '1.5rem', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))' }}>
                 {FANTASY_RULES.map(cat => (
                   <div key={cat.category} className="glass p-5" style={{ borderTop: `3px solid ${cat.color}`, borderRadius: '12px' }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '1rem' }}>
-                      <span style={{ fontSize: '1.5rem' }}>{cat.icon}</span>
-                      <span style={{ fontWeight: 900, fontSize: '1rem', color: cat.color, letterSpacing: '0.15em' }}>{cat.category}</span>
+                    <div className="flex items-center gap-2 mb-4">
+                      <span className="font-extrabold text-sm tracking-widest uppercase" style={{ color: cat.color }}>{cat.category}</span>
                     </div>
                     <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
                       {cat.rules.map((r, i) => (

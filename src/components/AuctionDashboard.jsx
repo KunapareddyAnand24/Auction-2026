@@ -3,17 +3,24 @@ import { createPortal } from 'react-dom';
 import { db } from '../firebase';
 import { ref, update, onValue, runTransaction, set, onDisconnect, push } from 'firebase/database';
 import { PLAYER_SETS } from '../data/playersData';
-import { MAX_SQUAD_SIZE, STARTING_PURSE_CR, round2 } from '../utils/fantasyScoring';
+import { round2 } from '../utils/fantasyScoring';
 import {
   ROUND_TIMER_SEC,
   QUICK_BID_INCREMENTS,
+  MIN_COMPULSORY_SQUAD_SIZE,
+  PURSE_OPTIONS_CR,
+  MAX_SQUAD_OPTIONS,
   formatINR,
   generateBidNonce,
   getPresenceSessionId,
   buildInviteLink,
+  getRoomConfig,
+  isRoomCreator,
   isAuthorizedTeamBidder,
   makeActivityEntry,
   toArray,
+  getPlayerInitials,
+  isPlaceholderImage,
 } from '../utils/auctionHelpers';
 import { exportTeamExcel, exportAllTeamsExcel } from '../utils/excelExport';
 import VoiceChat from './VoiceChat';
@@ -21,6 +28,7 @@ import LiveChatPanel from './LiveChatPanel';
 import TeamOwnerDashboard from './TeamOwnerDashboard';
 import AuctionStatsPanel from './AuctionStatsPanel';
 import PlayerExplorer from './PlayerExplorer';
+import RoomConfigPanel from './RoomConfigPanel';
 
 class AuctionDashboard extends Component {
   constructor(props) {
@@ -34,13 +42,18 @@ class AuctionDashboard extends Component {
       reconnectedFlash: false,
       onlinePresence: [],
       activeTab: 'live', // 'live' | 'squads' | 'stats' | 'players'
+      activityTab: 'bids', // 'bids' | 'sold' | 'unsold'
       soldCelebration: null,
       unsoldCelebration: null,
       setCelebration: null,
       isProcessingSold: false,
       currentPlayerImage: null,
+      photoFailed: false,
       showUnsoldConfirm: false,
-      chatOpen: typeof window !== 'undefined' ? window.innerWidth >= 1100 : true,
+      showConfigModal: false,
+      savingConfig: false,
+      configSavedNotice: '',
+      chatOpen: false,
       bidError: '',
       copiedInvite: false,
       soldTimeline: [],
@@ -77,7 +90,7 @@ class AuctionDashboard extends Component {
       !this.state.isProcessingSold
     ) {
       this.setState({ isProcessingSold: true }, () => {
-        setTimeout(() => this.handleSold(), 600);
+        setTimeout(() => this.handleSold(false), 600);
       });
     }
   }
@@ -164,7 +177,6 @@ class AuctionDashboard extends Component {
         : [];
       this.setState({ bidHistory: history });
 
-      // Broadcast celebrations once per unique ts
       const cel = data.celebration;
       if (cel && cel.ts && cel.ts !== prevCelTs) {
         if (cel.type === 'sold') {
@@ -182,7 +194,6 @@ class AuctionDashboard extends Component {
         }
       }
 
-      // Build sold timeline from teams
       if (data.teams) {
         const timeline = [];
         toArray(data.teams).forEach((t) => {
@@ -207,7 +218,7 @@ class AuctionDashboard extends Component {
   };
 
   fetchPlayerImage = async (playerName) => {
-    this.setState({ currentPlayerImage: null });
+    this.setState({ currentPlayerImage: null, photoFailed: false });
     try {
       const res = await fetch(
         `https://en.wikipedia.org/w/api.php?action=query&prop=pageimages&format=json&piprop=original&titles=${encodeURIComponent(playerName)}&origin=*`
@@ -216,10 +227,10 @@ class AuctionDashboard extends Component {
       const pages = data?.query?.pages || {};
       const pageId = Object.keys(pages)[0];
       if (pageId && pageId !== '-1' && pages[pageId].original?.source) {
-        this.setState({ currentPlayerImage: pages[pageId].original.source });
+        this.setState({ currentPlayerImage: pages[pageId].original.source, photoFailed: false });
       }
     } catch {
-      // Fallback to stored avatar URL gracefully
+      // gracefully fall back to stored image or clean monochrome badge
     }
   };
 
@@ -253,7 +264,7 @@ class AuctionDashboard extends Component {
     }
   };
 
-  handleWait = async () => {
+  handlePause = async () => {
     if (!this.roomRef || this.state.roomData?.paused) return;
     if (!this.props.isHost && this.props.isSpectator) return;
     await update(this.roomRef, {
@@ -261,13 +272,13 @@ class AuctionDashboard extends Component {
       pausedRemaining: this.state.localTimer,
       resumeRequested: false,
     });
-    await this.logActivity('pause', `Auction paused by ${this.props.userName || 'Participant'} (${this.state.localTimer}s left)`);
+    await this.logActivity('pause', `Auction paused by ${this.props.userName || 'Participant'} (${this.state.localTimer}s remaining)`);
   };
 
   handleRequestResume = async () => {
     if (!this.roomRef || this.props.isSpectator) return;
     await update(this.roomRef, { resumeRequested: true });
-    await this.logActivity('system', `${this.props.userName || 'Owner'} requested to resume the auction`);
+    await this.logActivity('system', `${this.props.userName || 'Owner'} requested to resume bidding`);
   };
 
   handleResume = async () => {
@@ -275,12 +286,11 @@ class AuctionDashboard extends Component {
     const { serverTimeOffset, localTimer, roomData } = this.state;
     const now = Date.now() + serverTimeOffset;
     const secondsLeft = Math.max(3, roomData.pausedRemaining ?? localTimer ?? ROUND_TIMER_SEC);
-    const newEndTime = now + secondsLeft * 1000;
     await update(this.roomRef, {
       paused: false,
       pausedRemaining: null,
       resumeRequested: false,
-      endTime: newEndTime,
+      endTime: now + secondsLeft * 1000,
     });
     await this.logActivity('resume', `Auction resumed by Admin (${secondsLeft}s remaining)`);
   };
@@ -301,57 +311,66 @@ class AuctionDashboard extends Component {
     this.setState({ isProcessingSold: true }, () => this.handleSold(false));
   };
 
+  getConfig = (data = this.state.roomData) => getRoomConfig(data);
+
+  handleSaveConfig = async (nextConfig) => {
+    if (!this.roomRef) return;
+    const validPurse = PURSE_OPTIONS_CR.includes(Number(nextConfig.initialPurse)) ? Number(nextConfig.initialPurse) : 100;
+    const validMax = MAX_SQUAD_OPTIONS.includes(Number(nextConfig.maxSquadSize)) ? Number(nextConfig.maxSquadSize) : 18;
+
+    this.setState({ savingConfig: true, configSavedNotice: '', bidError: '' });
+    try {
+      let rejected = '';
+      const result = await runTransaction(this.roomRef, (current) => {
+        if (!current) return current;
+        if (!isRoomCreator(current, this.props.userUid, this.props.isHost)) {
+          rejected = 'Only the Room Creator can modify room configuration.';
+          return;
+        }
+        if (current.status !== 'waiting' || current.config?.locked) {
+          rejected = 'Configuration is locked after the main auction starts.';
+          return;
+        }
+        current.config = {
+          initialPurse: validPurse,
+          maxSquadSize: validMax,
+          minSquadSize: MIN_COMPULSORY_SQUAD_SIZE,
+          currency: 'INR',
+          locked: false,
+          updatedAt: new Date().toISOString(),
+          updatedBy: this.props.userName || 'Room Creator',
+        };
+        if (Array.isArray(current.teams)) {
+          current.teams = current.teams.map((t) => ({
+            ...t,
+            purse: toArray(t.players).length === 0 ? validPurse : t.purse,
+          }));
+        }
+        return current;
+      });
+      if (!result.committed && rejected) {
+        this.showBidError(rejected);
+        this.setState({ savingConfig: false });
+        return;
+      }
+      this.setState({
+        savingConfig: false,
+        configSavedNotice: `Saved: ₹${validPurse} Cr purse · Squad ${MIN_COMPULSORY_SQUAD_SIZE}–${validMax}`,
+      });
+      setTimeout(() => this.setState({ configSavedNotice: '' }), 3000);
+    } catch (err) {
+      this.showBidError(`Failed to save config: ${err.message}`);
+      this.setState({ savingConfig: false });
+    }
+  };
+
   isTeamInactive = (team, minBidPrice) => {
-    const { roomData } = this.state;
-    const restedTeams = toArray(roomData?.restedTeams);
-    if (restedTeams.includes(team.id)) return true;
-    if (toArray(team.players).length >= MAX_SQUAD_SIZE) return true;
+    const cfg = this.getConfig();
+    if (toArray(team.players).length >= cfg.maxSquadSize) return true;
     if (Number(team.purse) < minBidPrice) return true;
     return false;
   };
 
-  isTeamRested = (teamId) => {
-    return toArray(this.state.roomData?.restedTeams).includes(teamId);
-  };
-
-  handleRest = async (team) => {
-    if (!this.roomRef || this.props.isSpectator) return;
-    if (!isAuthorizedTeamBidder(team, this.props.userUid, this.props.isSpectator)) {
-      this.showBidError('Only the team owner can rest this team.');
-      return;
-    }
-    const playerCount = toArray(team.players).length;
-    if (playerCount < 11) {
-      this.showBidError(`Need at least 11 players to REST (currently ${playerCount}).`);
-      return;
-    }
-    const restedTeams = toArray(this.state.roomData?.restedTeams);
-    if (restedTeams.includes(team.id)) return;
-    const updatedRested = [...restedTeams, team.id];
-    await update(this.roomRef, { restedTeams: updatedRested });
-    await this.logActivity('system', `${team.name} opted to REST (${playerCount}/${MAX_SQUAD_SIZE} players)`);
-    await this.checkAllTeamsDone(updatedRested);
-  };
-
-  checkAllTeamsDone = async (restedTeams) => {
-    const { roomData } = this.state;
-    if (!roomData) return;
-    const allDone = toArray(roomData.teams).every((t) => {
-      if (toArray(restedTeams).includes(t.id)) return true;
-      if (toArray(t.players).length >= MAX_SQUAD_SIZE) return true;
-      if (Number(t.purse) < 0.25) return true;
-      return false;
-    });
-    if (allDone) {
-      await this.finishAuction();
-    }
-  };
-
-  /**
-   * Authoritative, race-condition-free bid transaction.
-   * Supports quick increments: +₹25L (0.25), +₹50L (0.50), +₹1Cr (1.00).
-   * Resets server countdown to 15 seconds on every valid new bid.
-   */
   handleBid = async (team, incrementCr = 0.25) => {
     if (this.props.isSpectator) {
       this.showBidError('Spectators cannot place bids.');
@@ -360,7 +379,7 @@ class AuctionDashboard extends Component {
     const { roomData, serverTimeOffset, isConnected } = this.state;
     if (!roomData || roomData.status !== 'active' || roomData.paused) return;
     if (!isConnected) {
-      this.showBidError('Connection lost — waiting to reconnect before bidding.');
+      this.showBidError('Connection lost. Reconnecting before placing bid.');
       return;
     }
 
@@ -379,17 +398,13 @@ class AuctionDashboard extends Component {
           rejectedReason = 'Bidding is paused or inactive.';
           return;
         }
-        // Check server-authoritative deadline
         if (current.endTime && bidTime > current.endTime + 1500) {
-          rejectedReason = 'Timer has already expired for this player.';
+          rejectedReason = 'Countdown expired for this player.';
           return;
         }
 
-        // Prevent duplicate bid retries after reconnection
         const nonces = current.lastBidNonces || {};
-        if (nonces[bidNonce]) {
-          return;
-        }
+        if (nonces[bidNonce]) return;
 
         const curTeam = toArray(current.teams).find((t) => String(t.id) === String(team.id));
         if (!curTeam) {
@@ -397,15 +412,12 @@ class AuctionDashboard extends Component {
           return;
         }
         if (!isAuthorizedTeamBidder(curTeam, this.props.userUid, this.props.isSpectator)) {
-          rejectedReason = 'You are not authorized to bid for this team.';
+          rejectedReason = 'Not authorized to bid for this team.';
           return;
         }
-        if (toArray(curTeam.players).length >= MAX_SQUAD_SIZE) {
-          rejectedReason = 'Maximum squad size (18) reached.';
-          return;
-        }
-        if (toArray(current.restedTeams).includes(curTeam.id)) {
-          rejectedReason = 'Your team is resting.';
+        const curCfg = getRoomConfig(current);
+        if (toArray(curTeam.players).length >= curCfg.maxSquadSize) {
+          rejectedReason = `Maximum squad size (${curCfg.maxSquadSize}) reached.`;
           return;
         }
         if (String(current.highestBidderId) === String(curTeam.id)) {
@@ -415,13 +427,12 @@ class AuctionDashboard extends Component {
 
         const basePrice = round2(current.reAuctionBasePrice || player.basePrice || 0.25);
         const curBid = round2(current.currentBid || basePrice);
-        // On opening bid with no bidder yet, +0.25 opens at basePrice, higher quick buttons jump immediately
         const newBid = current.highestBidderId
           ? round2(curBid + incrementCr)
           : round2(incrementCr <= 0.25 ? basePrice : basePrice + incrementCr - 0.25);
 
         if (current.highestBidderId && newBid <= curBid) {
-          rejectedReason = 'Bid must be higher than current bid.';
+          rejectedReason = 'Bid must exceed current highest bid.';
           return;
         }
         if (Number(curTeam.purse) < newBid) {
@@ -429,7 +440,6 @@ class AuctionDashboard extends Component {
           return;
         }
 
-        // Always reset countdown to 15 seconds on valid new bid
         const newEndTime = bidTime + ROUND_TIMER_SEC * 1000;
         const bidKey = `bid_${bidTime}_${curTeam.id}`;
         const bidRecord = {
@@ -453,13 +463,11 @@ class AuctionDashboard extends Component {
         if (!current.bidHistory) current.bidHistory = {};
         current.bidHistory[bidKey] = bidRecord;
 
-        // Persist complete bid history per player
         if (!current.playerBidHistory) current.playerBidHistory = {};
         const pKey = String(player.id);
         if (!current.playerBidHistory[pKey]) current.playerBidHistory[pKey] = {};
         current.playerBidHistory[pKey][bidKey] = bidRecord;
 
-        // Track nonce (keep small)
         const nonceKeys = Object.keys(nonces);
         const trimmedNonces = {};
         nonceKeys.slice(-25).forEach((k) => { trimmedNonces[k] = true; });
@@ -479,23 +487,25 @@ class AuctionDashboard extends Component {
       }
     } catch (error) {
       console.error('Bid transaction failed:', error);
-      this.showBidError('Bid failed due to connection issue. Please try again.');
+      this.showBidError('Bid failed due to connection error. Please retry.');
     }
   };
 
   finishAuction = async () => {
     const { roomData } = this.state;
+    const cfg = this.getConfig(roomData);
     const teamsWithValidation = toArray(roomData?.teams).map((t) => ({
       ...t,
-      qualified: toArray(t.players).length >= 11,
+      qualified: toArray(t.players).length >= cfg.minSquadSize,
     }));
     await update(this.roomRef, {
       status: 'unsoldAuction',
       teams: teamsWithValidation,
       paused: false,
+      'config/locked': true,
       mainAuctionEndedAt: new Date().toISOString(),
     });
-    await this.logActivity('system', 'Main Auction ended — moving to Unsold Players Re-Auction');
+    await this.logActivity('system', 'Main auction closed. Advancing to Unsold Players Re-Auction.');
   };
 
   startAuctionForPlayer = async (index) => {
@@ -551,7 +561,7 @@ class AuctionDashboard extends Component {
           currentSet: nextSet,
           currentSetName: PLAYER_SETS[nextSet],
         });
-        await this.logActivity('system', `Completed ${PLAYER_SETS[currentSet]} — advancing to ${PLAYER_SETS[nextSet]}`);
+        await this.logActivity('system', `Completed ${PLAYER_SETS[currentSet]}. Advancing to ${PLAYER_SETS[nextSet]}.`);
         setTimeout(() => {
           this.setState({ setCelebration: null });
           this.startAuctionForPlayer(-1);
@@ -579,23 +589,20 @@ class AuctionDashboard extends Component {
         highestBidderOwner: null,
         endTime: now + ROUND_TIMER_SEC * 1000,
         status: 'active',
+        'config/locked': true,
         bidHistory: null,
         paused: false,
         pausedRemaining: null,
         resumeRequested: false,
         roundNonce: `r_${player.id}_${now}`,
       });
-      await this.logActivity('system', `Now on the block: ${player.name} (${player.role} · Base ${formatINR(basePrice)})`);
+      await this.logActivity('system', `On the block: ${player.name} (${player.role}, Base ${formatINR(basePrice)})`);
     } catch (error) {
       console.error('Failed to start auction:', error);
       this.showBidError(`Error starting player: ${error.message}`);
     }
   };
 
-  /**
-   * Authoritative, atomic SOLD / UNSOLD finalization via Firebase transaction.
-   * Prevents duplicate purchases, double purse deduction, and stale timer overwrites.
-   */
   handleSold = async (forceUnsold = false) => {
     if (!this.roomRef || !this.props.isHost) {
       this.setState({ isProcessingSold: false });
@@ -621,16 +628,19 @@ class AuctionDashboard extends Component {
         const teams = toArray(current.teams);
         const alreadySold = teams.some((t) =>
           toArray(t.players).some(
-            (p) => String(p.id) === String(player.id) || String(p.name || '').trim().toLowerCase() === String(player.name || '').trim().toLowerCase()
+            (p) =>
+              String(p.id) === String(player.id) ||
+              String(p.name || '').trim().toLowerCase() === String(player.name || '').trim().toLowerCase()
           )
         );
 
         const bidderId = forceUnsold ? null : current.highestBidderId;
         const winningPrice = round2(current.currentBid || player.basePrice || 0.25);
 
+        const curCfg = getRoomConfig(current);
         if (bidderId && !alreadySold) {
           const buyingTeam = teams.find((t) => String(t.id) === String(bidderId));
-          if (buyingTeam && Number(buyingTeam.purse) >= winningPrice && toArray(buyingTeam.players).length < MAX_SQUAD_SIZE) {
+          if (buyingTeam && Number(buyingTeam.purse) >= winningPrice && toArray(buyingTeam.players).length < curCfg.maxSquadSize) {
             current.teams = teams.map((t) => {
               if (String(t.id) === String(bidderId)) {
                 return {
@@ -653,7 +663,6 @@ class AuctionDashboard extends Component {
               return t;
             });
 
-            const isSteal = (player.rating || 0) >= 80 && winningPrice <= (player.basePrice || 0.25) * 1.25;
             const cel = {
               type: 'sold',
               playerName: player.name,
@@ -662,7 +671,6 @@ class AuctionDashboard extends Component {
               price: winningPrice,
               role: player.role,
               rating: player.rating,
-              isSteal: !!isSteal,
               ts: Date.now(),
             };
             current.celebration = cel;
@@ -672,17 +680,18 @@ class AuctionDashboard extends Component {
             if (!current.activity) current.activity = {};
             current.activity[`sold_${Date.now()}`] = makeActivityEntry(
               'sold',
-              `SOLD! ${player.name} → ${buyingTeam.name} (${buyingTeam.ownerName || buyingTeam.name}) for ${formatINR(winningPrice)}`
+              `SOLD: ${player.name} to ${buyingTeam.name} (${buyingTeam.ownerName || buyingTeam.name}) for ${formatINR(winningPrice)}`
             );
             finalOutcome = cel;
             return current;
           }
         }
 
-        // Unsold flow
         const unsoldList = toArray(current.unsoldPlayers);
         const alreadyUnsold = unsoldList.some(
-          (p) => String(p.id) === String(player.id) || String(p.name || '').trim().toLowerCase() === String(player.name || '').trim().toLowerCase()
+          (p) =>
+            String(p.id) === String(player.id) ||
+            String(p.name || '').trim().toLowerCase() === String(player.name || '').trim().toLowerCase()
         );
         if (!alreadyUnsold && !alreadySold) {
           unsoldList.push({
@@ -710,7 +719,7 @@ class AuctionDashboard extends Component {
         if (!current.activity) current.activity = {};
         current.activity[`unsold_${Date.now()}`] = makeActivityEntry(
           'unsold',
-          `UNSOLD: ${player.name} (${player.role}) — added to Re-Auction queue`
+          `UNSOLD: ${player.name} (${player.role}) queued for Re-Auction`
         );
         finalOutcome = cel;
         return current;
@@ -743,7 +752,7 @@ class AuctionDashboard extends Component {
       this.setState({ copiedInvite: true });
       setTimeout(() => this.setState({ copiedInvite: false }), 2000);
     } catch {
-      prompt('Share this invite link:', link);
+      prompt('Share invitation link:', link);
     }
   };
 
@@ -758,28 +767,40 @@ class AuctionDashboard extends Component {
       chatOpen,
       soldTimeline,
       activeTab,
+      activityTab,
       isConnected,
       reconnectedFlash,
       onlinePresence,
       bidError,
       copiedInvite,
+      currentPlayerImage,
+      photoFailed,
     } = this.state;
 
     if (!roomData) {
       return (
-        <div className="container text-center py-20 text-secondary">
-          <div className="text-xl font-bold text-accent animate-pulse">Connecting to Live Auction Room...</div>
+        <div className="t-live-grid">
+          <div className="t-skeleton" style={{ height: '420px' }} />
+          <div className="t-skeleton" style={{ height: '420px' }} />
+          <div className="t-skeleton" style={{ height: '420px' }} />
         </div>
       );
     }
 
+    const cfg = this.getConfig(roomData);
     const pool = this.getPlayersPool(roomData);
     const player = pool[roomData.currentPlayerIndex];
     if (!player) {
-      return <div className="container text-center text-secondary py-20">Loading next player...</div>;
+      return (
+        <div className="t-card p-8 text-center text-secondary">
+          Loading next player lot...
+        </div>
+      );
     }
 
-    const displayImage = this.state.currentPlayerImage || player.image;
+    const canEditConfig = isRoomCreator(roomData, this.props.userUid, this.props.isHost);
+
+    const realPhoto = currentPlayerImage || (!isPlaceholderImage(player.image) ? player.image : null);
     const teams = toArray(roomData.teams);
     const unsoldPlayers = toArray(roomData.unsoldPlayers);
     const effectiveBasePrice = round2(roomData.reAuctionBasePrice || player.basePrice || 0.25);
@@ -791,69 +812,89 @@ class AuctionDashboard extends Component {
     const myTeam = teams.find((t) => String(t.id) === String(this.props.myTeamId));
     const isSpectator = !!this.props.isSpectator;
     const activityList = toArray(roomData.activity);
+    const isUrgent = roomData.status === 'active' && !isPaused && localTimer <= 5;
+    const isLeadingMe = myTeam && String(roomData.highestBidderId) === String(myTeam.id);
 
-    let statusLabel = '🔴 LIVE';
-    let statusClass = 'status-badge-live';
+    let liveStatusText = 'LIVE';
+    let livePillClass = 't-pill--live';
     if (isPaused) {
-      statusLabel = '⏸ PAUSED';
-      statusClass = 'status-badge-paused';
+      liveStatusText = 'PAUSED';
+      livePillClass = 't-pill--gold';
     } else if (roomData.status === 'waiting') {
-      statusLabel = '⏳ WAITING';
-      statusClass = 'status-badge-waiting';
+      liveStatusText = soldCelebration ? 'SOLD' : unsoldCelebration ? 'UNSOLD' : 'STANDBY';
+      livePillClass = soldCelebration ? 't-pill--live' : unsoldCelebration ? 't-pill--danger' : 't-pill--neutral';
     }
 
     if (roomData.status === 'finished') {
       return (
-        <div className="container text-center pt-20">
-          <h2 className="gradient-text text-5xl mb-8">Auction Concluded!</h2>
-          <button className="btn btn-primary px-8 py-4 text-lg" onClick={() => this.props.setView('results')}>
-            View Final Squads &amp; Leaderboard
+        <div className="t-card p-10 text-center max-w-xl mx-auto mt-10">
+          <div className="t-player-kicker">Session Complete</div>
+          <h2 className="text-3xl font-extrabold text-primary mb-4">Auction Concluded</h2>
+          <p className="text-secondary text-sm mb-6">
+            All bidding rounds have finished. Review final squads, fantasy scores, and export Excel reports.
+          </p>
+          <button type="button" className="btn btn-primary" onClick={() => this.props.setView('results')}>
+            View Final Standings
           </button>
         </div>
       );
     }
 
     return (
-      <div className="auction-layout-wrapper">
+      <div className="t-panel-enter">
         {/* Connection Recovery Banner */}
         {!isConnected && (
           <div className="connection-banner connection-banner--offline">
-            ⟳ Connection lost — reconnecting automatically and syncing server timer...
+            Connection interrupted. Reconnecting automatically and synchronizing authoritative server timer.
           </div>
         )}
         {reconnectedFlash && isConnected && (
           <div className="connection-banner connection-banner--restored">
-            ✓ Reconnected! Current player, highest bid, and 15s server timer synchronized.
+            Connection restored. Current lot, highest bid, and countdown synchronized.
           </div>
         )}
 
-        {/* Top Control & Navigation Bar */}
-        <div className="auction-topbar glass mb-4">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="set-banner-inline">
-              🏏 {currentSetName}
+        {/* Section 7: Compact Broadcast Auction Room Header */}
+        <div className="t-room-header">
+          <div className="t-room-meta">
+            <span className="t-set-label">{currentSetName}</span>
+            <span className={`t-pill ${livePillClass}`}>
+              <span className={`t-status-dot ${isPaused ? 't-status-dot--warn' : roomData.status === 'active' ? 't-status-dot--live' : unsoldCelebration ? 't-status-dot--danger' : ''}`} />
+              {liveStatusText}
             </span>
-            <span className={`status-badge ${statusClass}`}>{statusLabel}</span>
-            <span className={`conn-pill ${isConnected ? 'online' : 'offline'}`}>
-              {isConnected ? '● SYNCED' : '○ OFFLINE'}
+            <span className={`t-pill ${isConnected ? 't-pill--live' : 't-pill--danger'}`}>
+              {isConnected ? 'SYNCED' : 'OFFLINE'}
             </span>
-            {isSpectator && <span className="mini-tag mini-tag--gray">👁 SPECTATOR</span>}
             {this.props.roomCode && (
-              <button type="button" className="btn-xs-outline" onClick={this.handleCopyInvite}>
-                {copiedInvite ? '✓ Link Copied' : `Room: ${this.props.roomCode} · Invite`}
-              </button>
+              <span className="t-pill t-pill--neutral">
+                ID: {this.props.roomCode}
+              </span>
             )}
+            <span className="t-pill t-pill--gold">
+              ₹{cfg.initialPurse} Cr · {cfg.minSquadSize}–{cfg.maxSquadSize} Squad
+            </span>
+            {isSpectator && <span className="t-pill t-pill--neutral">SPECTATOR</span>}
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="t-room-actions">
+            <button type="button" className="t-btn-sm" onClick={() => this.setState({ showConfigModal: true })}>
+              Config
+            </button>
+            {this.props.roomCode && (
+              <button type="button" className="t-btn-sm" onClick={this.handleCopyInvite}>
+                {copiedInvite ? 'Copied Link' : 'Invite'}
+              </button>
+            )}
             {myTeam && (
               <button
                 type="button"
-                className="btn-xs-outline"
+                className="t-btn-sm"
                 onClick={() =>
                   exportTeamExcel(teams, myTeam.id, {
                     roomCode: this.props.roomCode,
-                    startingPurse: STARTING_PURSE_CR,
+                    startingPurse: cfg.initialPurse,
+                    maxSquadSize: cfg.maxSquadSize,
+                    minSquadSize: cfg.minSquadSize,
                   })
                 }
               >
@@ -864,10 +905,12 @@ class AuctionDashboard extends Component {
               <>
                 <button
                   type="button"
-                  className="btn-xs-outline"
+                  className="t-btn-sm"
                   onClick={() =>
                     exportAllTeamsExcel(teams, this.props.roomCode, {
-                      startingPurse: STARTING_PURSE_CR,
+                      startingPurse: cfg.initialPurse,
+                      maxSquadSize: cfg.maxSquadSize,
+                      minSquadSize: cfg.minSquadSize,
                       playersPool: pool,
                       unsoldPlayers,
                     })
@@ -877,60 +920,69 @@ class AuctionDashboard extends Component {
                 </button>
                 <button
                   type="button"
-                  className="btn-xs-primary"
+                  className="t-btn-sm t-btn-sm--gold"
                   onClick={() => {
-                    if (window.confirm('End Main Auction now and proceed to Unsold Players Re-Auction?')) {
+                    if (window.confirm('End Main Auction and proceed to Unsold Players Round?')) {
                       this.finishAuction();
                     }
                   }}
                 >
-                  Go to Unsold Round →
+                  Unsold Round
                 </button>
               </>
             )}
           </div>
         </div>
 
-        {/* Workspace Section Tabs */}
-        <div className="workspace-tabs mb-5">
+        {/* Four Main Dashboard Section Tabs */}
+        <nav className="t-tabs" role="tablist">
           <button
             type="button"
-            className={`workspace-tab ${activeTab === 'live' ? 'active' : ''}`}
+            role="tab"
+            aria-selected={activeTab === 'live'}
+            className={`t-tab ${activeTab === 'live' ? 't-tab--active' : ''}`}
             onClick={() => this.setState({ activeTab: 'live' })}
           >
-            🔥 Live Auction
+            Live Auction
           </button>
           <button
             type="button"
-            className={`workspace-tab ${activeTab === 'squads' ? 'active' : ''}`}
+            role="tab"
+            aria-selected={activeTab === 'squads'}
+            className={`t-tab ${activeTab === 'squads' ? 't-tab--active' : ''}`}
             onClick={() => this.setState({ activeTab: 'squads' })}
           >
-            🛡️ Team Dashboards
+            Team Dashboards
+            <span className="t-tab-count">{teams.length}</span>
           </button>
           <button
             type="button"
-            className={`workspace-tab ${activeTab === 'stats' ? 'active' : ''}`}
+            role="tab"
+            aria-selected={activeTab === 'stats'}
+            className={`t-tab ${activeTab === 'stats' ? 't-tab--active' : ''}`}
             onClick={() => this.setState({ activeTab: 'stats' })}
           >
-            📊 Auction Stats
+            Auction Stats
           </button>
           <button
             type="button"
-            className={`workspace-tab ${activeTab === 'players' ? 'active' : ''}`}
+            role="tab"
+            aria-selected={activeTab === 'players'}
+            className={`t-tab ${activeTab === 'players' ? 't-tab--active' : ''}`}
             onClick={() => this.setState({ activeTab: 'players' })}
           >
-            🔍 Search Players ({pool.length})
+            Search Players
+            <span className="t-tab-count">{pool.length}</span>
           </button>
-        </div>
+        </nav>
 
-        {/* Overlays */}
+        {/* Broadcast Overlays */}
         {setCelebration && (
           <div className="set-complete-overlay">
             <div className="set-complete-card">
-              <div className="text-5xl mb-3">✅</div>
-              <div className="text-3xl font-black text-accent mb-2">{setCelebration}</div>
-              <div className="text-secondary text-lg">SET COMPLETE!</div>
-              <div className="text-sm text-secondary mt-2 animate-pulse">Moving to next set...</div>
+              <div className="t-player-kicker">Set Complete</div>
+              <div className="text-2xl font-extrabold text-primary mb-2">{setCelebration}</div>
+              <div className="text-secondary text-sm">Preparing next set...</div>
             </div>
           </div>
         )}
@@ -938,26 +990,25 @@ class AuctionDashboard extends Component {
         {soldCelebration && (
           <div className="sold-overlay" onClick={() => this.setState({ soldCelebration: null })}>
             <div className="sold-card">
-              <div className="sold-title">{soldCelebration.isSteal ? 'STEAL OF THE AUCTION!' : 'PLAYER SOLD!'}</div>
+              <div className="sold-title">PLAYER SOLD</div>
               <div className="sold-player-name">{soldCelebration.playerName}</div>
               <div className="sold-team-name">
-                Sold to {soldCelebration.teamName}
-                {soldCelebration.ownerName ? ` (${soldCelebration.ownerName})` : ''}
+                {soldCelebration.teamName}
+                {soldCelebration.ownerName ? ` — ${soldCelebration.ownerName}` : ''}
               </div>
               <div className="sold-price">{formatINR(soldCelebration.price)}</div>
               <div className="sold-details">
                 <span className="sold-detail-chip">{soldCelebration.role}</span>
-                {soldCelebration.rating ? <span className="sold-detail-chip">⭐ {soldCelebration.rating}</span> : null}
               </div>
               <button
                 type="button"
-                className="btn btn-outline px-8 py-2"
+                className="btn btn-outline mt-2"
                 onClick={(e) => {
                   e.stopPropagation();
                   this.setState({ soldCelebration: null });
                 }}
               >
-                Continue
+                Dismiss
               </button>
             </div>
           </div>
@@ -968,10 +1019,7 @@ class AuctionDashboard extends Component {
             <div className="unsold-card">
               <div className="unsold-title">UNSOLD</div>
               <div className="sold-player-name">{unsoldCelebration.playerName}</div>
-              <div className="unsold-subtitle">No valid bids received</div>
-              <div className="sold-details">
-                <span className="sold-detail-chip">{unsoldCelebration.role}</span>
-              </div>
+              <div className="unsold-subtitle">No qualifying bids received</div>
               <div className="unsold-note">Queued for Unsold Players Re-Auction</div>
             </div>
           </div>
@@ -980,16 +1028,16 @@ class AuctionDashboard extends Component {
         {this.state.showUnsoldConfirm && (
           <div className="modal-overlay">
             <div className="modal-card">
-              <div className="text-3xl mb-3">⚠️</div>
-              <div className="text-xl font-black text-danger mb-2">Mark as UNSOLD?</div>
+              <div className="t-player-kicker text-danger">Confirm Action</div>
+              <div className="text-xl font-extrabold text-primary mb-2">Mark Player Unsold</div>
               <div className="text-secondary text-sm mb-6">
-                <strong>{player.name}</strong> will be immediately marked UNSOLD and sent to the Re-Auction list.
+                {player.name} will be marked UNSOLD and moved to the Unsold Players Re-Auction queue.
               </div>
               <div className="flex gap-3 justify-center">
-                <button type="button" className="btn btn-danger px-6 py-2 font-bold" onClick={this.handleConfirmUnsold}>
-                  Yes, Mark Unsold
+                <button type="button" className="btn btn-danger" onClick={this.handleConfirmUnsold}>
+                  Confirm Unsold
                 </button>
-                <button type="button" className="btn btn-outline px-6 py-2" onClick={() => this.setState({ showUnsoldConfirm: false })}>
+                <button type="button" className="btn btn-outline" onClick={() => this.setState({ showUnsoldConfirm: false })}>
                   Cancel
                 </button>
               </div>
@@ -997,409 +1045,515 @@ class AuctionDashboard extends Component {
           </div>
         )}
 
-        {/* TAB: TEAM OWNER DASHBOARDS */}
+        {this.state.showConfigModal && (
+          <div className="modal-overlay" onClick={() => this.setState({ showConfigModal: false })}>
+            <div className="max-w-xl w-full" onClick={(e) => e.stopPropagation()}>
+              <RoomConfigPanel
+                config={cfg}
+                canEdit={canEditConfig}
+                isLocked={cfg.locked}
+                saving={this.state.savingConfig}
+                savedNotice={this.state.configSavedNotice}
+                onSave={this.handleSaveConfig}
+                mode="live"
+              />
+              <button
+                type="button"
+                className="btn btn-outline w-full mt-3"
+                onClick={() => this.setState({ showConfigModal: false })}
+              >
+                Close Configuration
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* TAB 2: TEAM DASHBOARDS */}
         {activeTab === 'squads' && (
-          <TeamOwnerDashboard
-            teams={teams}
-            myTeamId={this.props.myTeamId}
-            roomCode={this.props.roomCode}
-            startingPurse={STARTING_PURSE_CR}
-            onlinePresence={onlinePresence}
-          />
+          <div className="t-panel-enter">
+            <TeamOwnerDashboard
+              teams={teams}
+              myTeamId={this.props.myTeamId}
+              roomCode={this.props.roomCode}
+              startingPurse={cfg.initialPurse}
+              maxSquadSize={cfg.maxSquadSize}
+              minSquadSize={cfg.minSquadSize}
+              onlinePresence={onlinePresence}
+            />
+          </div>
         )}
 
-        {/* TAB: ADVANCED STATISTICS */}
+        {/* TAB 3: AUCTION STATS */}
         {activeTab === 'stats' && (
-          <AuctionStatsPanel
-            teams={teams}
-            playersPool={pool}
-            unsoldPlayers={unsoldPlayers}
-            startingPurse={STARTING_PURSE_CR}
-          />
+          <div className="t-panel-enter">
+            <AuctionStatsPanel
+              teams={teams}
+              playersPool={pool}
+              unsoldPlayers={unsoldPlayers}
+              startingPurse={cfg.initialPurse}
+              maxSquadSize={cfg.maxSquadSize}
+              minSquadSize={cfg.minSquadSize}
+            />
+          </div>
         )}
 
-        {/* TAB: SEARCH & FILTER PLAYERS */}
+        {/* TAB 4: SEARCH PLAYERS */}
         {activeTab === 'players' && (
-          <PlayerExplorer
-            playersPool={pool}
-            teams={teams}
-            unsoldPlayers={unsoldPlayers}
-            currentPlayerId={roomData.status === 'active' ? player.id : null}
-            playerBidHistory={roomData.playerBidHistory || {}}
-          />
+          <div className="t-panel-enter">
+            <PlayerExplorer
+              playersPool={pool}
+              teams={teams}
+              unsoldPlayers={unsoldPlayers}
+              currentPlayerId={roomData.status === 'active' ? player.id : null}
+              playerBidHistory={roomData.playerBidHistory || {}}
+            />
+          </div>
         )}
 
-        {/* TAB: LIVE AUCTION */}
+        {/* TAB 1: LIVE AUCTION — THREE-COLUMN BROADCAST TERMINAL */}
         {activeTab === 'live' && (
-          <div className="relative">
-            {this.props.isHost && roomData.status === 'waiting' && !this.state.isProcessingSold && !soldCelebration && !setCelebration && (
-              <div className="glass p-6 mb-6 text-center border-accent animate-fade-in">
-                <h2 className="text-2xl font-black text-accent mb-2 uppercase tracking-widest">
-                  Ready to Start Next Player?
-                </h2>
-                <p className="text-secondary text-sm mb-4">
-                  Each player gets a 15-second countdown that resets whenever a valid new bid is placed.
-                </p>
+          <div className="t-panel-enter">
+            {this.props.isHost && roomData.status === 'waiting' && !this.state.isProcessingSold && !soldCelebration && !unsoldCelebration && !setCelebration && (
+              <div className="t-ready-bar">
+                <div>
+                  <div className="t-player-kicker">Auction Control Ready</div>
+                  <div className="text-lg font-extrabold text-primary">Call Next Player to the Block</div>
+                  <div className="text-xs text-secondary">
+                    Server-synchronized 15-second countdown resets automatically on every valid bid.
+                  </div>
+                </div>
                 <button
                   type="button"
-                  className="btn btn-primary px-10 py-4 text-lg font-black"
+                  className="btn btn-primary"
                   onClick={() => this.startAuctionForPlayer(-1)}
                 >
-                  ▶ START NEXT PLAYER
+                  Start Next Player
                 </button>
               </div>
             )}
 
-            {bidError && <div className="alert-error mb-4 text-center">{bidError}</div>}
+            {bidError && (
+              <div className="alert-error mb-4 text-center">{bidError}</div>
+            )}
 
-            <div className="auction-grid animate-fade-in">
-              {/* LEFT: Current Player Card */}
-              <div className="glass p-5 flex flex-col gap-3 mobile-order-2">
-                <div className="player-image-container">
-                  <img src={displayImage} alt={player.name} />
-                  {player.rating ? <div className="player-rating-badge">{player.rating}</div> : null}
+            <div className="t-live-grid">
+              {/* LEFT COLUMN — AUCTION CONTROL PANEL */}
+              <aside className="t-card t-live-left-col">
+                <div className="t-card-header">
+                  <span className="t-card-title">Auction Control</span>
+                  <span className="t-pill t-pill--neutral">{roomData.status === 'active' ? '15s Lot' : liveStatusText}</span>
                 </div>
-
-                <div>
-                  <h2 className="text-2xl text-accent font-black leading-tight">{player.name}</h2>
-                  <div className="flex flex-wrap gap-1.5 mt-2">
-                    <span className="mini-tag mini-tag--gold">{player.role}</span>
-                    <span className="mini-tag mini-tag--gray">{player.iplTeam || 'IPL'}</span>
-                    <span className={`mini-tag ${isOverseas ? 'mini-tag--blue' : 'mini-tag--green'}`}>
-                      {player.country || 'India'} {isOverseas ? '(OS)' : '(IND)'}
-                    </span>
-                  </div>
-                </div>
-
-                <div className="base-price-banner">
-                  <span className="text-xs text-secondary uppercase font-bold tracking-wider">Base Price</span>
-                  <span className="text-xl font-black text-white">
-                    {formatINR(effectiveBasePrice)}{' '}
-                    <span className="text-xs text-secondary font-semibold">({effectiveBasePrice.toFixed(2)} Cr)</span>
-                  </span>
-                </div>
-
-                {player.stats && (
-                  <div className="stat-box">
-                    <div className="text-xs text-accent font-bold mb-2 tracking-widest">CAREER STATS</div>
-                    <div className="grid grid-cols-2 gap-2 text-xs">
-                      <div>MTS: <span className="font-bold text-white">{player.stats.matches}</span></div>
-                      {player.role !== 'Bowler' && <div>RUNS: <span className="font-bold text-white">{player.stats.runs}</span></div>}
-                      {player.role !== 'Bowler' && <div>SR: <span className="font-bold text-white">{player.stats.strikeRate}</span></div>}
-                      {(player.role === 'Bowler' || player.role === 'All-rounder') && <div>WKTS: <span className="font-bold text-white">{player.stats.wickets}</span></div>}
-                      {(player.role === 'Bowler' || player.role === 'All-rounder') && <div>ECO: <span className="font-bold text-white">{player.stats.economy}</span></div>}
+                <div className="t-card-body">
+                  {/* Countdown Timer */}
+                  <div className={`t-timer-block ${isUrgent ? 't-timer-block--urgent' : ''}`}>
+                    <div className="t-timer-label">
+                      {roomData.status === 'active'
+                        ? (isPaused ? 'Timer Paused' : 'Time Remaining')
+                        : 'Lot Status'}
                     </div>
-                  </div>
-                )}
-
-                {unsoldPlayers.length > 0 && (
-                  <div className="unsold-badge-panel">
-                    <span>⚡ {unsoldPlayers.length} player{unsoldPlayers.length > 1 ? 's' : ''} queued for Re-Auction</span>
-                  </div>
-                )}
-              </div>
-
-              {/* CENTER: 15s Timer + Highest Bid + Quick Bid Buttons + History */}
-              <div className="flex flex-col gap-4 mobile-order-1">
-                {/* Authoritative 15-Second Countdown */}
-                <div className={`glass text-center p-5 relative ${roomData.status === 'active' && !isPaused ? 'border-accent' : ''}`}>
-                  <div className="text-xs text-secondary font-bold tracking-widest uppercase mb-1">
-                    {roomData.status === 'active' ? '15s Server Countdown (Resets on Bid)' : 'Auction Status'}
-                  </div>
-                  <div className={`text-6xl font-black ${localTimer <= 5 && roomData.status === 'active' && !isPaused ? 'text-danger animate-pulse' : 'text-accent'}`}>
-                    {roomData.status === 'active' && !isPaused
-                      ? `${localTimer}s`
-                      : isPaused
-                        ? `${localTimer}s`
-                        : roomData.status.toUpperCase()}
-                  </div>
-                  {roomData.status === 'active' && (
-                    <div className="timer-progress-track mt-3">
-                      <div
-                        className="timer-progress-fill"
-                        style={{
-                          width: `${Math.max(0, Math.min(100, (localTimer / ROUND_TIMER_SEC) * 100))}%`,
-                          background: localTimer <= 5 ? '#ff4d4d' : '#d4af37',
-                        }}
-                      />
-                    </div>
-                  )}
-
-                  {isPaused && (
-                    <div className="paused-overlay animate-fade-in">
-                      <div className="text-warning text-xl font-black tracking-widest mb-2">⏸ AUCTION PAUSED</div>
-                      {resumeRequested && !this.props.isHost && (
-                        <div className="text-success text-xs mb-2 animate-pulse">Resume requested — waiting for Admin...</div>
-                      )}
-                      {this.props.isHost ? (
-                        <button type="button" className="btn btn-primary px-6 py-2 text-xs font-bold" onClick={this.handleResume}>
-                          {resumeRequested ? '🔔 RESUME NOW' : '▶ RESUME AUCTION'}
-                        </button>
-                      ) : !isSpectator ? (
-                        <button
-                          type="button"
-                          className="btn btn-outline border-success text-success px-5 py-2 text-xs font-bold"
-                          onClick={this.handleRequestResume}
-                          disabled={resumeRequested}
-                        >
-                          {resumeRequested ? '✓ Resume Requested' : 'Request Resume'}
-                        </button>
-                      ) : null}
-                    </div>
-                  )}
-                </div>
-
-                {/* Current Highest Bid & Quick Bids */}
-                <div className="glass text-center p-6 flex-1 flex flex-col justify-center relative">
-                  <div className="text-xs text-secondary mb-2 font-bold tracking-widest uppercase">
-                    Current Highest Bid
-                  </div>
-                  <div className="text-5xl md:text-6xl font-black text-white">
-                    {formatINR(currentBidPrice)}
-                  </div>
-                  <div className="text-xs text-secondary mt-1">{currentBidPrice.toFixed(2)} Cr</div>
-
-                  {roomData.highestBidderName ? (() => {
-                    const isMe = myTeam && String(roomData.highestBidderId) === String(myTeam.id);
-                    return (
-                      <div className={`leading-bidder-banner ${isMe ? 'mine' : 'other'}`}>
-                        <div className="font-black text-sm md:text-base">
-                          {isMe ? '🏆 YOU LEAD: ' : 'LEADING: '}
-                          {roomData.highestBidderName.toUpperCase()}
+                    {roomData.status === 'active' ? (
+                      <>
+                        <div className={`t-timer-value ${isUrgent ? 't-timer-value--urgent' : ''}`}>
+                          {String(localTimer).padStart(2, '0')}s
                         </div>
-                        <div className="text-xs opacity-90">
-                          Owner: {roomData.highestBidderOwner || roomData.highestBidderName}
+                        <div className="t-timer-bar">
+                          <div
+                            className={`t-timer-bar-fill ${isUrgent ? 't-timer-bar-fill--urgent' : ''}`}
+                            style={{ width: `${Math.max(0, Math.min(100, (localTimer / ROUND_TIMER_SEC) * 100))}%` }}
+                          />
                         </div>
+                      </>
+                    ) : (
+                      <div className={`t-timer-value t-timer-value--status ${soldCelebration ? 'text-success' : unsoldCelebration ? 'text-danger' : ''}`}>
+                        {soldCelebration ? 'SOLD' : unsoldCelebration ? 'UNSOLD' : 'WAITING'}
                       </div>
+                    )}
+                  </div>
+
+                  {/* Current Bid & Opening Bid */}
+                  <div className="t-bid-readout">
+                    <div className="t-bid-readout-row">
+                      <span className="t-bid-readout-label">Current Highest Bid</span>
+                      {roomData.highestBidderName && (
+                        <span className="t-pill t-pill--live">Active</span>
+                      )}
+                    </div>
+                    <div className="t-bid-readout-value">{formatINR(currentBidPrice)}</div>
+                    <div className="t-bid-opening-row">
+                      <span>Opening / Base Price</span>
+                      <strong>{formatINR(effectiveBasePrice)}</strong>
+                    </div>
+                  </div>
+
+                  {/* Quick Bid Buttons (Authorized Team Owner) */}
+                  {!isSpectator && myTeam ? (() => {
+                    const squadCount = toArray(myTeam.players).length;
+                    const isSquadFull = squadCount >= cfg.maxSquadSize;
+                    const minNeeded = Math.max(0, cfg.minSquadSize - squadCount);
+                    const canBidBase =
+                      roomData.status === 'active' &&
+                      localTimer > 0 &&
+                      !isPaused &&
+                      !isSquadFull &&
+                      !isLeadingMe &&
+                      isConnected;
+
+                    return (
+                      <>
+                        <div className="t-quick-bids">
+                          {QUICK_BID_INCREMENTS.map((inc) => {
+                            const targetBid = roomData.highestBidderId
+                              ? round2(currentBidPrice + inc.value)
+                              : round2(inc.value <= 0.25 ? effectiveBasePrice : effectiveBasePrice + inc.value - 0.25);
+                            const affordable = Number(myTeam.purse) >= targetBid;
+                            const disabled = !canBidBase || !affordable;
+                            return (
+                              <button
+                                key={inc.label}
+                                type="button"
+                                className="t-quick-bid-btn"
+                                disabled={disabled}
+                                onClick={() => this.handleBid(myTeam, inc.value)}
+                              >
+                                <span className="t-qb-inc">{inc.label}</span>
+                                <span className="t-qb-total">{formatINR(targetBid)}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+
+                        {isLeadingMe && (
+                          <div className="t-pill t-pill--gold w-full justify-center mb-3" style={{ padding: '7px 10px' }}>
+                            Leading Bid — {myTeam.name}
+                          </div>
+                        )}
+                        {isSquadFull && (
+                          <div className="t-pill t-pill--danger w-full justify-center mb-3" style={{ padding: '7px 10px' }}>
+                            Squad Full ({cfg.maxSquadSize}/{cfg.maxSquadSize})
+                          </div>
+                        )}
+
+                        <div className="t-purse-summary">
+                          <div className="t-mini-stat">
+                            <div className="t-mini-stat-label">Remaining Purse</div>
+                            <div className="t-mini-stat-val text-accent">{formatINR(myTeam.purse)}</div>
+                          </div>
+                          <div className="t-mini-stat">
+                            <div className="t-mini-stat-label">Available Slots</div>
+                            <div className="t-mini-stat-val">{Math.max(0, cfg.maxSquadSize - squadCount)} / {cfg.maxSquadSize}</div>
+                          </div>
+                        </div>
+                        {minNeeded > 0 && (
+                          <div className="t-pill t-pill--neutral w-full justify-center mb-3" style={{ padding: '6px 10px' }}>
+                            Need {minNeeded} more to reach min {cfg.minSquadSize}
+                          </div>
+                        )}
+
+                        {isPaused && !this.props.isHost && (
+                          <button
+                            type="button"
+                            className="t-btn-sm t-btn-sm--success w-full mb-3"
+                            style={{ height: '36px' }}
+                            disabled={resumeRequested}
+                            onClick={this.handleRequestResume}
+                          >
+                            {resumeRequested ? 'Resume Requested' : 'Request Resume'}
+                          </button>
+                        )}
+                      </>
                     );
-                  })() : (
-                    <div className="text-xs text-secondary italic mt-3">
-                      Opening bid starts at {formatINR(effectiveBasePrice)}
+                  })() : isSpectator ? (
+                    <div className="t-bid-readout text-center text-xs text-secondary">
+                      Spectator Mode. Bidding is restricted to authorized team owners.
                     </div>
-                  )}
+                  ) : null}
 
-                  {/* Quick Bid Buttons for Authorized Team Owner */}
-                  {!isSpectator && myTeam && (
-                    <div className="mt-5 w-full">
-                      {(() => {
-                        const isSquadFull = toArray(myTeam.players).length >= MAX_SQUAD_SIZE;
-                        const isRested = this.isTeamRested(myTeam.id);
-                        const isLeading = String(roomData.highestBidderId) === String(myTeam.id);
-                        const canBidBase =
-                          roomData.status === 'active' &&
-                          localTimer > 0 &&
-                          !isPaused &&
-                          !isSquadFull &&
-                          !isRested &&
-                          !isLeading &&
-                          isConnected;
-
-                        return (
-                          <>
-                            <div className="quick-bid-grid">
-                              {QUICK_BID_INCREMENTS.map((inc) => {
-                                const targetBid = roomData.highestBidderId
-                                  ? round2(currentBidPrice + inc.value)
-                                  : round2(inc.value <= 0.25 ? effectiveBasePrice : effectiveBasePrice + inc.value - 0.25);
-                                const affordable = Number(myTeam.purse) >= targetBid;
-                                const disabled = !canBidBase || !affordable;
-                                return (
-                                  <button
-                                    key={inc.label}
-                                    type="button"
-                                    className="quick-bid-btn"
-                                    disabled={disabled}
-                                    onClick={() => this.handleBid(myTeam, inc.value)}
-                                  >
-                                    <span className="quick-bid-inc">{inc.label}</span>
-                                    <span className="quick-bid-total">→ {formatINR(targetBid)}</span>
-                                  </button>
-                                );
-                              })}
-                            </div>
-
-                            {isLeading && (
-                              <div className="text-xs text-success font-bold mt-2">
-                                ✓ You hold the highest bid ({myTeam.name})
-                              </div>
-                            )}
-                            {isSquadFull && (
-                              <div className="text-xs text-danger font-bold mt-2">
-                                Squad full ({MAX_SQUAD_SIZE}/{MAX_SQUAD_SIZE})
-                              </div>
-                            )}
-                            <div className="text-xs text-secondary mt-2">
-                              Your Remaining Purse: <strong className="text-accent">{formatINR(myTeam.purse)}</strong> · Slots Open:{' '}
-                              <strong className="text-white">{Math.max(0, MAX_SQUAD_SIZE - toArray(myTeam.players).length)}</strong>
-                            </div>
-
-                            {/* Secondary Controls */}
-                            <div className="flex flex-wrap gap-2 justify-center mt-4">
-                              {roomData.status === 'active' && !isPaused && (
-                                <button type="button" className="btn btn-outline border-warning text-warning py-2 px-4 text-xs" onClick={this.handleWait}>
-                                  ⏸ Pause
-                                </button>
-                              )}
-                              {(() => {
-                                const count = toArray(myTeam.players).length;
-                                const canRest = count >= 11;
-                                return (
-                                  <button
-                                    type="button"
-                                    className={`btn rest-btn py-2 px-4 text-xs ${isRested ? 'rest-btn--done' : ''}`}
-                                    onClick={() => this.handleRest(myTeam)}
-                                    disabled={isRested || isSquadFull}
-                                    title={canRest ? 'Stop bidding safely' : `Need ${11 - count} more player(s)`}
-                                  >
-                                    {isRested ? '✅ RESTED' : canRest ? `REST (${count}/18)` : `REST (need ${11 - count})`}
-                                  </button>
-                                );
-                              })()}
-                            </div>
-                          </>
-                        );
-                      })()}
-                    </div>
-                  )}
-
-                  {isSpectator && (
-                    <div className="mt-4 p-3 rounded-lg bg-white/5 text-xs text-secondary">
-                      👁 Watching in Spectator Mode — bidding controls are restricted to authorized team owners.
-                    </div>
-                  )}
-
-                  {/* Admin / Host Auction Controls */}
+                  {/* Administrator Controls (Pause, Resume, Sell Now, Mark Unsold — NO RESET/REST) */}
                   {this.props.isHost && roomData.status === 'active' && (
-                    <div className="host-control-strip mt-4">
-                      <span className="text-[10px] uppercase font-black tracking-widest text-accent">Admin Controls</span>
-                      <div className="flex flex-wrap gap-2 justify-center mt-2">
+                    <div className="t-admin-controls">
+                      <div className="t-admin-controls-label">Administrator Controls</div>
+                      <div className="t-admin-btn-grid">
                         {!isPaused ? (
-                          <button type="button" className="btn-xs-outline" onClick={this.handleWait}>
-                            ⏸ Pause
+                          <button type="button" className="t-btn-sm" onClick={this.handlePause}>
+                            Pause
                           </button>
                         ) : (
-                          <button type="button" className="btn-xs-primary" onClick={this.handleResume}>
-                            ▶ Resume
+                          <button type="button" className="t-btn-sm t-btn-sm--gold" onClick={this.handleResume}>
+                            {resumeRequested ? 'Resume Now' : 'Resume'}
                           </button>
                         )}
                         <button
                           type="button"
-                          className="btn-xs-primary"
-                          style={{ background: '#00d084', color: '#050508' }}
+                          className="t-btn-sm t-btn-sm--success"
                           disabled={!roomData.highestBidderId}
                           onClick={this.handleForceSell}
                         >
-                          ✓ Sell Now
+                          Sell Now
                         </button>
-                        <button type="button" className="btn-xs-danger" onClick={this.handleUnsoldClick}>
-                          ✕ Mark Unsold
+                        <button
+                          type="button"
+                          className="t-btn-sm t-btn-sm--danger"
+                          style={{ gridColumn: '1 / -1' }}
+                          onClick={this.handleUnsoldClick}
+                        >
+                          Mark Unsold
                         </button>
                       </div>
                     </div>
                   )}
                 </div>
+              </aside>
 
-                {/* Live Bid History for Current Player */}
-                <div className="glass p-4 max-h-[200px] overflow-y-auto">
-                  <div className="flex justify-between items-center mb-2 pb-2 border-b border-white/10">
-                    <h4 className="text-xs tracking-widest text-accent font-black uppercase">
-                      Live Bid History — {player.name}
-                    </h4>
-                    <span className="text-[10px] text-secondary">{bidHistory.length} bid{bidHistory.length !== 1 ? 's' : ''}</span>
+              {/* CENTER COLUMN — PLAYER AUCTION DISPLAY */}
+              <section className="t-player-stage t-live-center-col">
+                <div className="t-player-hero">
+                  <div className="t-player-photo-frame">
+                    {realPhoto && !photoFailed ? (
+                      <img
+                        src={realPhoto}
+                        alt={player.name}
+                        onError={() => this.setState({ photoFailed: true })}
+                      />
+                    ) : (
+                      <div className="t-player-fallback">
+                        {getPlayerInitials(player.name)}
+                        <span>No Photo</span>
+                      </div>
+                    )}
+                    {player.rating ? (
+                      <div className="t-player-rating-tag">RTG {player.rating}</div>
+                    ) : null}
                   </div>
-                  {bidHistory.length === 0 ? (
-                    <div className="text-secondary text-center py-4 italic text-xs">Awaiting first bid...</div>
-                  ) : (
-                    bidHistory.map((bid, i) => {
-                      const isMe = myTeam && String(bid.teamId) === String(myTeam.id);
-                      return (
-                        <div key={i} className="flex justify-between py-1.5 text-xs border-b border-white/5 last:border-0 px-1">
-                          <span>
-                            <strong style={{ color: isMe ? '#d4af37' : '#22c55e' }}>{bid.teamName}</strong>
-                            {bid.ownerName && <span className="text-secondary"> ({bid.ownerName})</span>}{' '}
-                            bid <strong className="text-white">{formatINR(bid.amount)}</strong>
-                          </span>
-                          <span className="text-secondary">{bid.time}</span>
-                        </div>
-                      );
-                    })
-                  )}
-                </div>
-              </div>
 
-              {/* RIGHT: Live Teams & Purse Summary */}
-              <div className="glass p-5 mobile-order-3 flex flex-col gap-3 overflow-y-auto" style={{ maxHeight: '84vh' }}>
-                <div className="flex justify-between items-center border-b border-white/10 pb-2">
-                  <h3 className="text-accent tracking-widest font-black text-sm uppercase">
-                    Teams ({teams.length})
-                  </h3>
+                  <div className="min-w-0 w-full">
+                    <div className="t-player-kicker">
+                      {currentSetName} · LOT #{roomData.currentPlayerIndex + 1}
+                    </div>
+                    <h1 className="t-player-name">{player.name}</h1>
+
+                    <div className="t-player-meta-grid">
+                      <div className="t-meta-item">
+                        <div className="t-meta-label">Playing Role</div>
+                        <div className="t-meta-value">{player.role}</div>
+                      </div>
+                      <div className="t-meta-item">
+                        <div className="t-meta-label">Country</div>
+                        <div className="t-meta-value">
+                          {player.country || 'India'} {isOverseas ? '(OS)' : '(IND)'}
+                        </div>
+                      </div>
+                      <div className="t-meta-item">
+                        <div className="t-meta-label">IPL Franchise</div>
+                        <div className="t-meta-value">{player.iplTeam || '—'}</div>
+                      </div>
+                    </div>
+
+                    {/* Separated Base Price & Current Highest Bid Panels */}
+                    <div className="t-price-split">
+                      <div className="t-price-box">
+                        <div className="t-price-box-label">Base Price</div>
+                        <div className="t-price-box-value">{formatINR(effectiveBasePrice)}</div>
+                        <div className="t-price-box-sub">{effectiveBasePrice.toFixed(2)} Cr</div>
+                      </div>
+                      <div className="t-price-box t-price-box--highest">
+                        <div className="t-price-box-label">Current Highest Bid</div>
+                        <div className="t-price-box-value">{formatINR(currentBidPrice)}</div>
+                        <div className="t-price-box-sub">{currentBidPrice.toFixed(2)} Cr</div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Leading Team & Status Strip */}
+                <div className={`t-leading-strip ${roomData.highestBidderName ? (isLeadingMe ? 't-leading-strip--mine' : 't-leading-strip--active') : ''}`}>
+                  <div>
+                    <div className="t-meta-label">
+                      {roomData.highestBidderName ? 'Leading Bidder' : 'Auction Status'}
+                    </div>
+                    <div className="font-bold text-sm text-primary mt-0.5">
+                      {roomData.highestBidderName
+                        ? `${roomData.highestBidderName} — Owner: ${roomData.highestBidderOwner || roomData.highestBidderName}`
+                        : 'Awaiting opening bid'}
+                    </div>
+                  </div>
+                  <span className={`t-pill ${livePillClass}`}>{liveStatusText}</span>
+                </div>
+
+                {/* Career Statistics Strip */}
+                <div className="t-career-stats-strip">
+                  <div className="t-career-stat-cell">
+                    <div className="t-career-stat-label">Matches</div>
+                    <div className="t-career-stat-value">{player.stats?.matches ?? 0}</div>
+                  </div>
+                  <div className="t-career-stat-cell">
+                    <div className="t-career-stat-label">Runs</div>
+                    <div className="t-career-stat-value">{player.stats?.runs ?? 0}</div>
+                  </div>
+                  <div className="t-career-stat-cell">
+                    <div className="t-career-stat-label">Strike Rate</div>
+                    <div className="t-career-stat-value">{player.stats?.strikeRate ?? 0}</div>
+                  </div>
+                  <div className="t-career-stat-cell">
+                    <div className="t-career-stat-label">Wickets</div>
+                    <div className="t-career-stat-value">{player.stats?.wickets ?? 0}</div>
+                  </div>
+                  <div className="t-career-stat-cell">
+                    <div className="t-career-stat-label">Economy</div>
+                    <div className="t-career-stat-value">{player.stats?.economy ?? 0}</div>
+                  </div>
+                </div>
+              </section>
+
+              {/* RIGHT COLUMN — TEAM BIDDING STATUS */}
+              <aside className="t-card t-live-teams-col">
+                <div className="t-card-header">
+                  <span className="t-card-title">Team Bidding Status</span>
                   <button
                     type="button"
-                    className="btn-xs-outline"
+                    className="t-btn-sm"
                     onClick={() => this.setState({ activeTab: 'squads' })}
                   >
                     Full View
                   </button>
                 </div>
-
-                <div className="flex flex-col gap-3">
+                <div className="t-team-status-list">
                   {teams.map((team) => {
-                    const inactive = this.isTeamInactive(team, 0.25);
                     const isLeading = String(roomData.highestBidderId) === String(team.id);
+                    const isMine = String(team.id) === String(this.props.myTeamId);
                     const squad = toArray(team.players);
                     const spent = round2(squad.reduce((s, p) => s + (Number(p.soldPrice) || 0), 0));
+                    const slotsLeft = Math.max(0, cfg.maxSquadSize - squad.length);
+                    const minNeeded = Math.max(0, cfg.minSquadSize - squad.length);
                     const online = onlinePresence.some(
                       (p) => (p.teamId && String(p.teamId) === String(team.id)) || (team.ownerUid && p.uid === team.ownerUid)
                     );
+
                     return (
                       <div
                         key={team.id}
-                        className={`bg-panel p-3.5 rounded-lg border transition-all ${
-                          isLeading
-                            ? 'border-success'
-                            : String(team.id) === String(this.props.myTeamId)
-                              ? 'border-accent'
-                              : 'border-white/10'
-                        } ${inactive ? 'opacity-65' : ''}`}
+                        className={`t-team-status-card ${isLeading ? 't-team-status-card--leading' : isMine ? 't-team-status-card--mine' : ''}`}
                       >
-                        <div className="flex justify-between items-start gap-2">
+                        <div className="t-ts-top">
                           <div className="min-w-0">
-                            <div className="font-bold text-sm text-white flex items-center gap-1.5 flex-wrap">
-                              <span className={`presence-dot ${online ? 'online' : ''}`} />
-                              <span>{team.name}</span>
-                              {isLeading && <span className="mini-tag mini-tag--green">HIGHEST</span>}
-                              {inactive && <span className="mini-tag mini-tag--red">REST</span>}
+                            <div className="t-ts-name">
+                              <span className={`t-status-dot ${online ? 't-status-dot--live' : ''}`} />
+                              <span className="truncate">{team.name}</span>
                             </div>
-                            <div className="text-[10px] text-secondary mt-0.5">
-                              Owner: {team.ownerName || team.name}
-                            </div>
+                            <div className="t-ts-owner truncate">{team.ownerName || team.name}</div>
                           </div>
-                          <div className="text-right flex-shrink-0">
-                            <div className="text-accent font-black text-base">{formatINR(team.purse)}</div>
-                            <div className="text-[10px] text-secondary">Spent: {formatINR(spent)}</div>
+                          <div>
+                            <div className="t-ts-purse">{formatINR(team.purse)}</div>
+                            <div className="t-ts-spent">Spent {formatINR(spent)}</div>
                           </div>
                         </div>
-                        <div className="flex justify-between text-[10px] text-secondary mt-2 pt-2 border-t border-white/5">
-                          <span>Squad: <strong className="text-white">{squad.length} / {MAX_SQUAD_SIZE}</strong></span>
-                          <span>Slots: <strong className="text-success">{Math.max(0, MAX_SQUAD_SIZE - squad.length)}</strong></span>
+                        <div className="t-ts-bottom">
+                          <span>Squad {squad.length}/{cfg.maxSquadSize}</span>
+                          <span>{minNeeded > 0 ? `Min -${minNeeded}` : `Slots ${slotsLeft}`}</span>
+                          {isLeading ? (
+                            <span className="text-success font-bold">HIGHEST BID</span>
+                          ) : isMine ? (
+                            <span className="text-accent font-bold">YOUR TEAM</span>
+                          ) : (
+                            <span>{slotsLeft === 0 ? 'FULL' : 'ACTIVE'}</span>
+                          )}
                         </div>
                       </div>
                     );
                   })}
                 </div>
-              </div>
+              </aside>
             </div>
+
+            {/* BOTTOM SECTION — AUCTION ACTIVITY (Recent Bids, Sold History, Unsold History) */}
+            <section className="t-activity-section">
+              <div className="t-activity-tabs">
+                <button
+                  type="button"
+                  className={`t-activity-tab ${activityTab === 'bids' ? 't-activity-tab--active' : ''}`}
+                  onClick={() => this.setState({ activityTab: 'bids' })}
+                >
+                  Recent Bids ({bidHistory.length})
+                </button>
+                <button
+                  type="button"
+                  className={`t-activity-tab ${activityTab === 'sold' ? 't-activity-tab--active' : ''}`}
+                  onClick={() => this.setState({ activityTab: 'sold' })}
+                >
+                  Sold History ({soldTimeline.length})
+                </button>
+                <button
+                  type="button"
+                  className={`t-activity-tab ${activityTab === 'unsold' ? 't-activity-tab--active' : ''}`}
+                  onClick={() => this.setState({ activityTab: 'unsold' })}
+                >
+                  Unsold History ({unsoldPlayers.length})
+                </button>
+              </div>
+              <div className="t-activity-body">
+                {activityTab === 'bids' && (
+                  bidHistory.length === 0 ? (
+                    <div className="text-secondary text-xs py-4">No bids placed on {player.name} yet.</div>
+                  ) : (
+                    bidHistory.map((b, i) => (
+                      <div key={i} className="t-activity-row">
+                        <div>
+                          <strong className="text-primary">{b.teamName}</strong>
+                          <span className="text-secondary"> — {b.ownerName || b.teamName}</span>
+                          {i === 0 && <span className="t-pill t-pill--live ml-2">Leading</span>}
+                        </div>
+                        <strong className="text-accent">{formatINR(b.amount)}</strong>
+                        <span className="text-xs text-secondary">{b.time}</span>
+                      </div>
+                    ))
+                  )
+                )}
+
+                {activityTab === 'sold' && (
+                  soldTimeline.length === 0 ? (
+                    <div className="text-secondary text-xs py-4">No players sold yet in this session.</div>
+                  ) : (
+                    soldTimeline.slice(0, 40).map((entry, i) => (
+                      <div key={i} className="t-activity-row">
+                        <div>
+                          <strong className="text-primary">{entry.name}</strong>
+                          <span className="text-secondary"> ({entry.role}) — {entry.teamName}</span>
+                        </div>
+                        <strong className="text-success">{formatINR(entry.soldPrice)}</strong>
+                        <span className="text-xs text-secondary">{entry.auctionStatus || 'Sold'}</span>
+                      </div>
+                    ))
+                  )
+                )}
+
+                {activityTab === 'unsold' && (
+                  unsoldPlayers.length === 0 ? (
+                    <div className="text-secondary text-xs py-4">No unsold players recorded yet.</div>
+                  ) : (
+                    unsoldPlayers.map((p, i) => (
+                      <div key={i} className="t-activity-row">
+                        <div>
+                          <strong className="text-primary">{p.name}</strong>
+                          <span className="text-secondary"> ({p.role} · {p.iplTeam || 'IPL'})</span>
+                        </div>
+                        <span className="text-accent font-semibold">{formatINR(p.basePrice || 0.25)}</span>
+                        <span className="t-pill t-pill--danger">Unsold</span>
+                      </div>
+                    ))
+                  )
+                )}
+              </div>
+            </section>
           </div>
         )}
 
-        {/* Smooth CSS Bottom Ticker (replaces deprecated <marquee>) */}
+        {/* Smooth Broadcast Bottom Ticker */}
         {soldTimeline.length > 0 && createPortal(
           <div className="sold-ticker-bar">
             <div className="sold-ticker-track">
               {[...soldTimeline, ...soldTimeline].map((entry, i) => (
                 <span key={i} className="sold-ticker-item">
-                  <strong className="text-white">{entry.name}</strong> →{' '}
-                  <span className="text-success">{entry.teamName}</span>{' '}
+                  <strong className="text-primary">{entry.name}</strong> ·{' '}
+                  <span className="text-success">{entry.teamName}</span> ·{' '}
                   <strong className="text-accent">{formatINR(entry.soldPrice)}</strong>
                 </span>
               ))}
@@ -1408,7 +1562,7 @@ class AuctionDashboard extends Component {
           document.body
         )}
 
-        {/* Floating Live Chat, Activity, Online Participants & Voice */}
+        {/* Floating Communications Drawer */}
         <div className="floating-sidebar">
           {chatOpen && (
             <>
@@ -1430,10 +1584,10 @@ class AuctionDashboard extends Component {
           <div className="chat-toggle-bar !mt-0">
             <button
               type="button"
-              className="chat-toggle-btn w-full shadow-lg border border-accent border-opacity-30"
+              className="chat-toggle-btn w-full"
               onClick={() => this.setState((s) => ({ chatOpen: !s.chatOpen }))}
             >
-              {chatOpen ? '▼ Hide Chat & Activity' : `▲ Chat · Activity · Online (${onlinePresence.length})`}
+              {chatOpen ? 'Close Communications' : `Communications (${onlinePresence.length})`}
             </button>
           </div>
         </div>

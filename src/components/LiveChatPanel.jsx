@@ -3,8 +3,7 @@ import { ref, onValue, push, remove, update, serverTimestamp } from 'firebase/da
 import { db } from '../firebase';
 import { toArray } from '../utils/auctionHelpers';
 
-const QUICK_EMOJIS = ['🔥', '👏', '😂', '💰', '😮', '🏏', '⚡', '🏆'];
-const REACTION_EMOJIS = ['🔥', '👏', '😂', '💰', '😮'];
+const REACTION_LABELS = ['Agree', 'High', 'Bold', 'Note'];
 
 export default function LiveChatPanel({
   roomCode,
@@ -15,7 +14,7 @@ export default function LiveChatPanel({
   participants = [],
   activityLog = [],
 }) {
-  const [activeTab, setActiveTab] = useState('chat'); // 'chat' | 'activity' | 'online'
+  const [activeTab, setActiveTab] = useState('chat');
   const [messages, setMessages] = useState([]);
   const [mutedUsers, setMutedUsers] = useState({});
   const [reports, setReports] = useState([]);
@@ -28,7 +27,6 @@ export default function LiveChatPanel({
     }
   });
   const [message, setMessage] = useState('');
-  const [showEmojiPicker, setShowEmojiPicker] = useState(false);
   const [notice, setNotice] = useState('');
   const messagesEndRef = useRef(null);
 
@@ -50,9 +48,7 @@ export default function LiveChatPanel({
       setMessages(list);
     });
 
-    const unsubMuted = onValue(mutedRef, (snap) => {
-      setMutedUsers(snap.val() || {});
-    });
+    const unsubMuted = onValue(mutedRef, (snap) => setMutedUsers(snap.val() || {}));
 
     const unsubReports = onValue(reportsRef, (snap) => {
       const val = snap.val();
@@ -87,39 +83,37 @@ export default function LiveChatPanel({
   const handleSend = async () => {
     if (!message.trim() || !db || !roomCode) return;
     if (isMuted && !isHost) {
-      showNotice('You are muted by the auction admin.');
+      showNotice('You have been muted by the administrator.');
       return;
     }
     try {
-      const chatRef = ref(db, `rooms/${roomCode}/chat`);
-      await push(chatRef, {
+      await push(ref(db, `rooms/${roomCode}/chat`), {
         sender: senderName || 'Viewer',
         senderKey: myKey,
         senderUid: currentUserUid || null,
         role: isHost ? 'ADMIN' : isSpectator ? 'SPECTATOR' : 'OWNER',
         text: message.trim(),
-        ts: Date.now(),
+        ts: serverTimestamp(),
         time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
         reactions: {},
       });
       setMessage('');
-      setShowEmojiPicker(false);
     } catch (err) {
       console.error('Send message failed:', err);
-      showNotice('Could not send message.');
+      showNotice('Message could not be sent.');
     }
   };
 
-  const handleToggleReaction = async (msg, emoji) => {
+  const handleToggleReaction = async (msg, label) => {
     if (!db || !roomCode) return;
     const reactorKey = myKey.replace(/[.#$/[\]]/g, '_');
-    const existing = msg.reactions?.[emoji]?.[reactorKey];
-    const reactionRef = ref(db, `rooms/${roomCode}/chat/${msg.id}/reactions/${emoji}/${reactorKey}`);
+    const existing = msg.reactions?.[label]?.[reactorKey];
+    const reactionRef = ref(db, `rooms/${roomCode}/chat/${msg.id}/reactions/${label}/${reactorKey}`);
     try {
       if (existing) {
         await remove(reactionRef);
       } else {
-        await update(ref(db, `rooms/${roomCode}/chat/${msg.id}/reactions/${emoji}`), {
+        await update(ref(db, `rooms/${roomCode}/chat/${msg.id}/reactions/${label}`), {
           [reactorKey]: senderName || 'User',
         });
       }
@@ -130,47 +124,35 @@ export default function LiveChatPanel({
 
   const handleDeleteMessage = async (msgId) => {
     if (!isHost || !db || !roomCode) return;
-    try {
-      await remove(ref(db, `rooms/${roomCode}/chat/${msgId}`));
-      showNotice('Message deleted.');
-    } catch (err) {
-      console.error('Delete error:', err);
-    }
+    await remove(ref(db, `rooms/${roomCode}/chat/${msgId}`));
+    showNotice('Message removed.');
   };
 
   const handleToggleMute = async (targetKey, targetName) => {
     if (!isHost || !db || !roomCode || !targetKey) return;
     const safeKey = String(targetKey).replace(/[.#$/[\]]/g, '_');
-    try {
-      if (mutedUsers[safeKey]) {
-        await remove(ref(db, `rooms/${roomCode}/mutedUsers/${safeKey}`));
-        showNotice(`Unmuted ${targetName}`);
-      } else {
-        await update(ref(db, `rooms/${roomCode}/mutedUsers`), {
-          [safeKey]: { name: targetName, mutedAt: serverTimestamp() },
-        });
-        showNotice(`Muted ${targetName}`);
-      }
-    } catch (err) {
-      console.error('Mute error:', err);
+    if (mutedUsers[safeKey]) {
+      await remove(ref(db, `rooms/${roomCode}/mutedUsers/${safeKey}`));
+      showNotice(`Unmuted ${targetName}`);
+    } else {
+      await update(ref(db, `rooms/${roomCode}/mutedUsers`), {
+        [safeKey]: { name: targetName, mutedAt: serverTimestamp() },
+      });
+      showNotice(`Muted ${targetName}`);
     }
   };
 
   const handleReportMessage = async (msg) => {
     if (!db || !roomCode) return;
-    try {
-      await push(ref(db, `rooms/${roomCode}/chatReports`), {
-        messageId: msg.id,
-        text: msg.text,
-        reportedUser: msg.sender,
-        reportedKey: msg.senderKey || msg.sender,
-        reportedBy: senderName || 'User',
-        ts: serverTimestamp(),
-      });
-      showNotice('Message reported to admin.');
-    } catch (err) {
-      console.error('Report error:', err);
-    }
+    await push(ref(db, `rooms/${roomCode}/chatReports`), {
+      messageId: msg.id,
+      text: msg.text,
+      reportedUser: msg.sender,
+      reportedKey: msg.senderKey || msg.sender,
+      reportedBy: senderName || 'User',
+      ts: serverTimestamp(),
+    });
+    showNotice('Message reported.');
   };
 
   const handleToggleBlock = (targetKey, targetName) => {
@@ -181,9 +163,9 @@ export default function LiveChatPanel({
       try {
         localStorage.setItem('apl_blocked_users', JSON.stringify(next));
       } catch {
-        // ignore storage failure
+        // ignore
       }
-      showNotice(exists ? `Unblocked ${targetName}` : `Blocked ${targetName} locally`);
+      showNotice(exists ? `Unblocked ${targetName}` : `Blocked ${targetName}`);
       return next;
     });
   };
@@ -197,48 +179,33 @@ export default function LiveChatPanel({
   const visibleMessages = messages.filter((m) => !blockedUids.includes(m.senderKey || m.sender));
 
   const activityColor = (type) => {
-    if (type === 'sold') return '#00d084';
-    if (type === 'unsold') return '#ff6b6b';
-    if (type === 'bid') return '#d4af37';
-    if (type === 'pause' || type === 'resume') return '#4fc3f7';
-    return '#a0aaba';
+    if (type === 'sold') return '#20B982';
+    if (type === 'unsold') return '#E05252';
+    if (type === 'bid') return '#D4AF55';
+    return '#A3AAB8';
   };
 
   return (
     <div className="chat-panel live-chat-upgraded">
-      {/* Header Tabs */}
       <div className="chat-tabs-bar">
-        <button
-          type="button"
-          className={`chat-tab-btn ${activeTab === 'chat' ? 'active' : ''}`}
-          onClick={() => setActiveTab('chat')}
-        >
-          💬 Chat
+        <button type="button" className={`chat-tab-btn ${activeTab === 'chat' ? 'active' : ''}`} onClick={() => setActiveTab('chat')}>
+          Chat
         </button>
-        <button
-          type="button"
-          className={`chat-tab-btn ${activeTab === 'activity' ? 'active' : ''}`}
-          onClick={() => setActiveTab('activity')}
-        >
-          ⚡ Activity
+        <button type="button" className={`chat-tab-btn ${activeTab === 'activity' ? 'active' : ''}`} onClick={() => setActiveTab('activity')}>
+          Activity
         </button>
-        <button
-          type="button"
-          className={`chat-tab-btn ${activeTab === 'online' ? 'active' : ''}`}
-          onClick={() => setActiveTab('online')}
-        >
-          <span className="chat-online-dot" /> ({participants.length})
+        <button type="button" className={`chat-tab-btn ${activeTab === 'online' ? 'active' : ''}`} onClick={() => setActiveTab('online')}>
+          Online ({participants.length})
         </button>
       </div>
 
       {notice && <div className="chat-notice-toast">{notice}</div>}
 
-      {/* TAB 1: CHAT */}
       {activeTab === 'chat' && (
         <>
           <div className="chat-messages">
             {visibleMessages.length === 0 && (
-              <div className="chat-empty">Chat is live — react &amp; talk strategy!</div>
+              <div className="chat-empty">No messages yet.</div>
             )}
             {visibleMessages.map((m) => {
               const isMe = (m.senderKey || m.sender) === myKey;
@@ -248,84 +215,51 @@ export default function LiveChatPanel({
               return (
                 <div key={m.id} className={`chat-bubble ${isMe ? 'chat-bubble--me' : 'chat-bubble--other'}`}>
                   <div className="flex justify-between items-center gap-2 mb-0.5">
-                    <div className="chat-sender flex items-center gap-1">
+                    <div className="chat-sender flex items-center gap-1.5">
                       <span>{m.sender}</span>
-                      {m.role === 'ADMIN' && <span className="mini-tag mini-tag--gold">HOST</span>}
-                      {m.role === 'SPECTATOR' && <span className="mini-tag mini-tag--gray">SPEC</span>}
-                      {senderIsMuted && <span className="mini-tag mini-tag--red">MUTED</span>}
+                      {m.role === 'ADMIN' && <span className="t-pill t-pill--gold" style={{ padding: '1px 5px', fontSize: '0.55rem' }}>Host</span>}
+                      {m.role === 'SPECTATOR' && <span className="t-pill t-pill--neutral" style={{ padding: '1px 5px', fontSize: '0.55rem' }}>Spec</span>}
+                      {senderIsMuted && <span className="t-pill t-pill--danger" style={{ padding: '1px 5px', fontSize: '0.55rem' }}>Muted</span>}
                     </div>
                     <span className="chat-time">{m.time}</span>
                   </div>
                   <div className="chat-text">{m.text}</div>
 
-                  {/* Reactions row */}
                   <div className="chat-reactions-row">
-                    {REACTION_EMOJIS.map((em) => {
-                      const count = m.reactions?.[em] ? Object.keys(m.reactions[em]).length : 0;
+                    {REACTION_LABELS.map((lbl) => {
+                      const count = m.reactions?.[lbl] ? Object.keys(m.reactions[lbl]).length : 0;
                       const myReactor = myKey.replace(/[.#$/[\]]/g, '_');
-                      const reacted = !!(m.reactions?.[em]?.[myReactor]);
+                      const reacted = !!m.reactions?.[lbl]?.[myReactor];
                       return (
                         <button
-                          key={em}
+                          key={lbl}
                           type="button"
                           className={`reaction-pill ${reacted ? 'active' : ''}`}
-                          onClick={() => handleToggleReaction(m, em)}
-                          title={`React ${em}`}
+                          onClick={() => handleToggleReaction(m, lbl)}
                         >
-                          {em}{count > 0 ? ` ${count}` : ''}
+                          {lbl}{count > 0 ? ` ${count}` : ''}
                         </button>
                       );
                     })}
                   </div>
 
-                  {/* Moderation / Report / Block Controls */}
                   {!isMe && (
                     <div className="chat-msg-actions">
-                      <button
-                        type="button"
-                        className="chat-micro-btn"
-                        onClick={() => handleReportMessage(m)}
-                        title="Report message"
-                      >
-                        Report
-                      </button>
-                      <button
-                        type="button"
-                        className="chat-micro-btn"
-                        onClick={() => handleToggleBlock(m.senderKey || m.sender, m.sender)}
-                        title="Block user locally"
-                      >
-                        Block
-                      </button>
+                      <button type="button" className="chat-micro-btn" onClick={() => handleReportMessage(m)}>Report</button>
+                      <button type="button" className="chat-micro-btn" onClick={() => handleToggleBlock(m.senderKey || m.sender, m.sender)}>Block</button>
                       {isHost && (
                         <>
-                          <button
-                            type="button"
-                            className="chat-micro-btn text-warning"
-                            onClick={() => handleToggleMute(m.senderKey || m.sender, m.sender)}
-                          >
+                          <button type="button" className="chat-micro-btn text-accent" onClick={() => handleToggleMute(m.senderKey || m.sender, m.sender)}>
                             {senderIsMuted ? 'Unmute' : 'Mute'}
                           </button>
-                          <button
-                            type="button"
-                            className="chat-micro-btn text-danger"
-                            onClick={() => handleDeleteMessage(m.id)}
-                          >
-                            Delete
-                          </button>
+                          <button type="button" className="chat-micro-btn text-danger" onClick={() => handleDeleteMessage(m.id)}>Delete</button>
                         </>
                       )}
                     </div>
                   )}
                   {isMe && isHost && (
                     <div className="chat-msg-actions">
-                      <button
-                        type="button"
-                        className="chat-micro-btn text-danger"
-                        onClick={() => handleDeleteMessage(m.id)}
-                      >
-                        Delete
-                      </button>
+                      <button type="button" className="chat-micro-btn text-danger" onClick={() => handleDeleteMessage(m.id)}>Delete</button>
                     </div>
                   )}
                 </div>
@@ -334,33 +268,10 @@ export default function LiveChatPanel({
             <div ref={messagesEndRef} />
           </div>
 
-          {showEmojiPicker && (
-            <div className="emoji-picker-strip">
-              {QUICK_EMOJIS.map((em) => (
-                <button
-                  key={em}
-                  type="button"
-                  className="emoji-pick-btn"
-                  onClick={() => setMessage((prev) => `${prev}${em}`)}
-                >
-                  {em}
-                </button>
-              ))}
-            </div>
-          )}
-
           <div className="chat-input-row">
-            <button
-              type="button"
-              className="chat-emoji-toggle"
-              onClick={() => setShowEmojiPicker((s) => !s)}
-              title="Insert emoji"
-            >
-              😀
-            </button>
             <input
               className="chat-input"
-              placeholder={isMuted && !isHost ? 'You are muted by admin' : 'Type a message...'}
+              placeholder={isMuted && !isHost ? 'Muted by admin' : 'Enter message...'}
               value={message}
               onChange={(e) => setMessage(e.target.value)}
               onKeyDown={(e) => {
@@ -372,31 +283,21 @@ export default function LiveChatPanel({
               maxLength={220}
               disabled={isMuted && !isHost}
             />
-            <button
-              type="button"
-              className="chat-send-btn"
-              onClick={handleSend}
-              disabled={!message.trim() || (isMuted && !isHost)}
-            >
-              ▶
+            <button type="button" className="chat-send-btn" onClick={handleSend} disabled={!message.trim() || (isMuted && !isHost)} style={{ width: 'auto', padding: '0 12px', fontSize: '0.68rem', letterSpacing: '0.06em' }}>
+              SEND
             </button>
           </div>
         </>
       )}
 
-      {/* TAB 2: ACTIVITY FEED */}
       {activeTab === 'activity' && (
         <div className="chat-messages">
           {sortedActivity.length === 0 ? (
-            <div className="chat-empty">No auction activity yet.</div>
+            <div className="chat-empty">No activity recorded yet.</div>
           ) : (
             sortedActivity.map((act, i) => (
-              <div
-                key={i}
-                className="activity-feed-item"
-                style={{ borderLeftColor: activityColor(act.type) }}
-              >
-                <div className="text-xs text-white">{act.message}</div>
+              <div key={i} className="activity-feed-item" style={{ borderLeftColor: activityColor(act.type) }}>
+                <div className="text-xs text-primary">{act.message}</div>
                 <div className="text-[10px] text-secondary mt-0.5">{act.time}</div>
               </div>
             ))
@@ -404,14 +305,10 @@ export default function LiveChatPanel({
         </div>
       )}
 
-      {/* TAB 3: ONLINE PARTICIPANTS & REPORTS */}
       {activeTab === 'online' && (
         <div className="chat-messages">
-          <div className="text-[10px] uppercase tracking-widest text-accent font-bold mb-2">
-            Connected Participants ({participants.length})
-          </div>
           {participants.length === 0 ? (
-            <div className="chat-empty">Connecting presence...</div>
+            <div className="chat-empty">No active connections.</div>
           ) : (
             participants.map((p) => {
               const safeKey = String(p.uid || p.name || '').replace(/[.#$/[\]]/g, '_');
@@ -419,22 +316,16 @@ export default function LiveChatPanel({
               return (
                 <div key={p.sessionId || p.name} className="online-user-row">
                   <div className="flex items-center gap-2 min-w-0">
-                    <span className="presence-dot online" />
+                    <span className="t-status-dot t-status-dot--live" />
                     <div className="min-w-0">
-                      <div className="text-xs font-bold text-white truncate">
-                        {p.teamName || p.name}
-                      </div>
+                      <div className="text-xs font-bold text-primary truncate">{p.teamName || p.name}</div>
                       <div className="text-[10px] text-secondary truncate">
-                        {p.name} · {p.isHost ? 'Admin/Host' : p.isSpectator ? 'Spectator' : 'Owner'}
+                        {p.name} · {p.isHost ? 'Admin' : p.isSpectator ? 'Spectator' : 'Owner'}
                       </div>
                     </div>
                   </div>
                   {isHost && !p.isHost && (
-                    <button
-                      type="button"
-                      className="chat-micro-btn text-warning"
-                      onClick={() => handleToggleMute(p.uid || p.name, p.name)}
-                    >
+                    <button type="button" className="chat-micro-btn text-accent" onClick={() => handleToggleMute(p.uid || p.name, p.name)}>
                       {pMuted ? 'Unmute' : 'Mute'}
                     </button>
                   )}
@@ -445,22 +336,15 @@ export default function LiveChatPanel({
 
           {blockedUids.length > 0 && (
             <div className="mt-3 pt-2 border-t border-white/10">
-              <div className="text-[10px] uppercase tracking-widest text-secondary font-bold mb-1">
-                Blocked Locally ({blockedUids.length})
-              </div>
               <button
                 type="button"
                 className="chat-micro-btn text-accent"
                 onClick={() => {
                   setBlockedUids([]);
-                  try {
-                    localStorage.removeItem('apl_blocked_users');
-                  } catch {
-                    // ignore
-                  }
+                  try { localStorage.removeItem('apl_blocked_users'); } catch { /* ignore */ }
                 }}
               >
-                Unblock All
+                Unblock All ({blockedUids.length})
               </button>
             </div>
           )}
@@ -468,19 +352,15 @@ export default function LiveChatPanel({
           {isHost && reports.length > 0 && (
             <div className="mt-4 pt-2 border-t border-white/10">
               <div className="text-[10px] uppercase tracking-widest text-danger font-bold mb-2">
-                Reported Messages ({reports.length})
+                Reports ({reports.length})
               </div>
               {reports.map((r) => (
                 <div key={r.id} className="report-card">
-                  <div className="text-[11px] font-bold text-white">{r.reportedUser}</div>
-                  <div className="text-[11px] text-secondary italic">"{r.text}"</div>
+                  <div className="text-[11px] font-bold text-primary">{r.reportedUser}</div>
+                  <div className="text-[11px] text-secondary">"{r.text}"</div>
                   <div className="flex justify-between items-center mt-1">
                     <span className="text-[9px] text-secondary">by {r.reportedBy}</span>
-                    <button
-                      type="button"
-                      className="chat-micro-btn text-danger"
-                      onClick={() => handleDismissReport(r.id)}
-                    >
+                    <button type="button" className="chat-micro-btn text-danger" onClick={() => handleDismissReport(r.id)}>
                       Dismiss
                     </button>
                   </div>

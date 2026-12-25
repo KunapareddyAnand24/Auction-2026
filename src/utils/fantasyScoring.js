@@ -5,7 +5,7 @@
 
 export const STARTING_PURSE_CR = 100;
 export const MAX_SQUAD_SIZE = 18;
-export const MIN_SQUAD_SIZE = 11;
+export const MIN_SQUAD_SIZE = 15;
 
 export const FANTASY_RULES = {
   BATTING: {
@@ -181,7 +181,13 @@ export function calculateRoleDistribution(players = []) {
  * Includes players purchased in both Main Auction ('Sold') and Unsold Players Auction ('Re-Auctioned').
  * Guarantees no duplicate players are counted.
  */
-export function calculateTeamLeaderboard(teams = [], startingPurse = STARTING_PURSE_CR, customStatsMap = null) {
+export function calculateTeamLeaderboard(
+  teams = [],
+  startingPurse = STARTING_PURSE_CR,
+  customStatsMap = null,
+  maxSquadSize = MAX_SQUAD_SIZE,
+  minSquadSize = MIN_SQUAD_SIZE
+) {
   const entries = (teams || []).map((team) => {
     const uniquePlayers = deduplicatePlayers(team.players || []);
     const scoredPlayers = uniquePlayers.map((rawPlayer) => {
@@ -226,7 +232,11 @@ export function calculateTeamLeaderboard(teams = [], startingPurse = STARTING_PU
       teamName: team.name || `Team ${team.id}`,
       ownerName: team.ownerName || team.owner || team.name || 'Owner',
       totalPlayers: uniquePlayers.length,
-      availableSlots: Math.max(0, MAX_SQUAD_SIZE - uniquePlayers.length),
+      maxSquadSize,
+      minSquadSize,
+      availableSlots: Math.max(0, maxSquadSize - uniquePlayers.length),
+      minRequired: Math.max(0, minSquadSize - uniquePlayers.length),
+      meetsMinimum: uniquePlayers.length >= minSquadSize,
       totalPurse,
       amountSpent,
       remainingPurse,

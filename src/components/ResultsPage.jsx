@@ -2,11 +2,8 @@ import React, { Component } from 'react';
 import { ref, onValue, update } from 'firebase/database';
 import { db, firestore, auth } from '../firebase';
 import { collection, addDoc } from 'firebase/firestore';
-import {
-  STARTING_PURSE_CR,
-  calculateTeamLeaderboard,
-} from '../utils/fantasyScoring';
-import { formatINR, toArray } from '../utils/auctionHelpers';
+import { calculateTeamLeaderboard } from '../utils/fantasyScoring';
+import { formatINR, getRoomConfig, toArray } from '../utils/auctionHelpers';
 import { exportTeamExcel, exportAllTeamsExcel } from '../utils/excelExport';
 import TeamOwnerDashboard from './TeamOwnerDashboard';
 import AuctionStatsPanel from './AuctionStatsPanel';
@@ -66,7 +63,8 @@ class ResultsPage extends Component {
   persistResultsIfNeeded = async (teams, customStatsMap) => {
     if (this.state.historySaved || !teams || teams.length === 0) return;
 
-    const leaderboard = calculateTeamLeaderboard(teams, STARTING_PURSE_CR, customStatsMap);
+    const cfg = getRoomConfig(this.state.roomData);
+    const leaderboard = calculateTeamLeaderboard(teams, cfg.initialPurse, customStatsMap, cfg.maxSquadSize, cfg.minSquadSize);
     if (leaderboard.length === 0) return;
 
     this.setState({ historySaved: true });
@@ -189,9 +187,10 @@ class ResultsPage extends Component {
   };
 
   handleSyncLeaderboard = async () => {
+    const cfg = getRoomConfig(this.state.roomData);
     const teams = this.state.roomData?.teams || this.props.teams || [];
     const customStatsMap = this.state.roomData?.customPlayerStats || null;
-    const leaderboard = calculateTeamLeaderboard(teams, STARTING_PURSE_CR, customStatsMap);
+    const leaderboard = calculateTeamLeaderboard(teams, cfg.initialPurse, customStatsMap, cfg.maxSquadSize, cfg.minSquadSize);
 
     if (db && this.props.roomCode) {
       try {
@@ -210,21 +209,22 @@ class ResultsPage extends Component {
           })),
           fantasyCalculatedAt: new Date().toISOString(),
         });
-        this.setState({ syncMessage: '✓ Fantasy Leaderboard recalculated and synchronized to all participants!' });
+        this.setState({ syncMessage: 'Fantasy Leaderboard recalculated and synchronized to all participants.' });
       } catch (err) {
         this.setState({ syncMessage: `Sync failed: ${err.message}` });
       }
     } else {
-      this.setState({ syncMessage: '✓ Local Fantasy Leaderboard recalculated!' });
+      this.setState({ syncMessage: 'Local Fantasy Leaderboard recalculated.' });
     }
   };
 
   render() {
+    const cfg = getRoomConfig(this.state.roomData);
     const teams = toArray(this.state.roomData?.teams || this.props.teams);
     const customStatsMap = this.state.roomData?.customPlayerStats || null;
     const pool = toArray(this.state.roomData?.playersPool);
     const unsoldPlayers = toArray(this.state.roomData?.unsoldPlayers);
-    const leaderboard = calculateTeamLeaderboard(teams, STARTING_PURSE_CR, customStatsMap);
+    const leaderboard = calculateTeamLeaderboard(teams, cfg.initialPurse, customStatsMap, cfg.maxSquadSize, cfg.minSquadSize);
     const { expandedTeams, activeTab, syncMessage, editingPlayerId, statForm } = this.state;
 
     if (leaderboard.length === 0) {
@@ -282,6 +282,9 @@ class ResultsPage extends Component {
                 exportTeamExcel(myEntry, null, {
                   totalTeams: leaderboard.length,
                   roomCode: this.props.roomCode,
+                  startingPurse: cfg.initialPurse,
+                  maxSquadSize: cfg.maxSquadSize,
+                  minSquadSize: cfg.minSquadSize,
                   customStatsMap,
                 })
               }
@@ -293,7 +296,9 @@ class ResultsPage extends Component {
             className="btn btn-outline px-5 py-2.5 text-xs font-black"
             onClick={() =>
               exportAllTeamsExcel(teams, this.props.roomCode || 'SOLO', {
-                startingPurse: STARTING_PURSE_CR,
+                startingPurse: cfg.initialPurse,
+                maxSquadSize: cfg.maxSquadSize,
+                minSquadSize: cfg.minSquadSize,
                 customStatsMap,
                 playersPool: pool,
                 unsoldPlayers,
@@ -305,42 +310,42 @@ class ResultsPage extends Component {
         </div>
 
         {/* Tabs */}
-        <div className="workspace-tabs mb-6 justify-center">
+        <div className="t-tabs mb-6">
           <button
             type="button"
-            className={`workspace-tab ${activeTab === 'leaderboard' ? 'active' : ''}`}
+            className={`t-tab ${activeTab === 'leaderboard' ? 't-tab--active' : ''}`}
             onClick={() => this.setState({ activeTab: 'leaderboard' })}
           >
-            🏆 Fantasy Leaderboard
+            Fantasy Leaderboard
           </button>
           <button
             type="button"
-            className={`workspace-tab ${activeTab === 'squads' ? 'active' : ''}`}
+            className={`t-tab ${activeTab === 'squads' ? 't-tab--active' : ''}`}
             onClick={() => this.setState({ activeTab: 'squads' })}
           >
-            🛡️ Final Squads
+            Final Squads
           </button>
           <button
             type="button"
-            className={`workspace-tab ${activeTab === 'stats' ? 'active' : ''}`}
+            className={`t-tab ${activeTab === 'stats' ? 't-tab--active' : ''}`}
             onClick={() => this.setState({ activeTab: 'stats' })}
           >
-            📊 Auction Statistics
+            Auction Stats
           </button>
           <button
             type="button"
-            className={`workspace-tab ${activeTab === 'players' ? 'active' : ''}`}
+            className={`t-tab ${activeTab === 'players' ? 't-tab--active' : ''}`}
             onClick={() => this.setState({ activeTab: 'players' })}
           >
-            🔍 Search Players
+            Search Players
           </button>
           {canSync && (
             <button
               type="button"
-              className={`workspace-tab ${activeTab === 'sync' ? 'active' : ''}`}
+              className={`t-tab ${activeTab === 'sync' ? 't-tab--active' : ''}`}
               onClick={() => this.setState({ activeTab: 'sync' })}
             >
-              ⚙️ Admin Score Sync
+              Admin Score Sync
             </button>
           )}
         </div>
@@ -357,7 +362,9 @@ class ResultsPage extends Component {
             teams={teams}
             myTeamId={this.props.myTeamId}
             roomCode={this.props.roomCode}
-            startingPurse={STARTING_PURSE_CR}
+            startingPurse={cfg.initialPurse}
+            maxSquadSize={cfg.maxSquadSize}
+            minSquadSize={cfg.minSquadSize}
             customStatsMap={customStatsMap}
           />
         )}
@@ -368,7 +375,9 @@ class ResultsPage extends Component {
             teams={teams}
             playersPool={pool}
             unsoldPlayers={unsoldPlayers}
-            startingPurse={STARTING_PURSE_CR}
+            startingPurse={cfg.initialPurse}
+            maxSquadSize={cfg.maxSquadSize}
+            minSquadSize={cfg.minSquadSize}
           />
         )}
 
@@ -396,10 +405,10 @@ class ResultsPage extends Component {
               </div>
               <button
                 type="button"
-                className="btn btn-primary text-xs py-2.5 px-5 font-black"
+                className="t-btn-sm t-btn-sm--gold"
                 onClick={this.handleSyncLeaderboard}
               >
-                ↻ Recalculate &amp; Sync Leaderboard
+                Recalculate &amp; Sync Leaderboard
               </button>
             </div>
 
@@ -605,6 +614,9 @@ class ResultsPage extends Component {
                           exportTeamExcel(entry, null, {
                             totalTeams: leaderboard.length,
                             roomCode: this.props.roomCode,
+                            startingPurse: cfg.initialPurse,
+                            maxSquadSize: cfg.maxSquadSize,
+                            minSquadSize: cfg.minSquadSize,
                             customStatsMap,
                           })
                         }
@@ -650,7 +662,7 @@ class ResultsPage extends Component {
                                     <td className="text-right font-black text-success text-xs">
                                       {p.fantasyScore.toFixed(2)}
                                       {!b.hasStats && <span className="text-[10px] text-secondary ml-1">(no stats)</span>}
-                                      {p.hasCustomStats && <span className="text-[10px] text-accent ml-1">★</span>}
+                                      {p.hasCustomStats && <span className="text-[10px] text-accent ml-1">SYNC</span>}
                                     </td>
                                   </tr>
                                 );

@@ -237,7 +237,7 @@ class VoiceChat extends Component {
     
     cleanupCall = (pid) => {
         if (this.calls[pid]) {
-            try { this.calls[pid].close(); } catch(e) {}
+            try { this.calls[pid].close(); } catch { /* ignore */ }
             delete this.calls[pid];
         }
         
@@ -320,7 +320,7 @@ class VoiceChat extends Component {
                     newSpeaking[id] = isSpeaking;
                     changed = true;
                 }
-            } catch (e) {
+            } catch {
                 // Ignore errors if stream ended or nodes disconnected
             }
         });
@@ -364,7 +364,7 @@ class VoiceChat extends Component {
         this.analysers = {};
         
         if (this.peer) { 
-            try { this.peer.destroy(); } catch (_) {} 
+            try { this.peer.destroy(); } catch { /* ignore */ } 
             this.peer = null; 
         }
         
@@ -379,16 +379,15 @@ class VoiceChat extends Component {
 
     render() {
         const { muted, connected, peerCount, error, joining, joined, speakingPeers } = this.state;
-        const isSelfSpeaking = speakingPeers['local'] && !muted;
 
         return (
             <div className="voice-panel">
                 <div className="voice-header">
-                    🎙️ VOICE CHAT
+                    VOICE CHANNEL
                     {connected && (
                         <span className="voice-connected-badge">
-                            <span className="voice-live-dot"></span>
-                            LIVE · {peerCount + 1} in call
+                            <span className="t-status-dot t-status-dot--live"></span>
+                            {peerCount + 1} Connected
                         </span>
                     )}
                 </div>
@@ -397,35 +396,32 @@ class VoiceChat extends Component {
 
                 {!joined ? (
                     <button
-                        className="btn btn-primary w-full py-3 font-bold"
+                        className="btn btn-outline w-full"
                         onClick={this.joinVoice}
                         disabled={joining}
                     >
-                        {joining ? '⏳ Connecting...' : '🎙️ Join Voice Call'}
+                        {joining ? 'Connecting...' : 'Join Voice Channel'}
                     </button>
                 ) : (
                     <div className="voice-controls flex-col gap-2">
                         <div className="flex gap-2 w-full">
                             <button
-                                className={`voice-btn flex-1 ${muted ? 'voice-btn--muted' : 'voice-btn--active'} ${isSelfSpeaking ? 'ring-2 ring-success' : ''}`}
+                                className={`t-btn-sm flex-1 ${muted ? 't-btn-sm--danger' : 't-btn-sm--success'}`}
                                 onClick={this.toggleMute}
-                                title={muted ? 'Unmute' : 'Mute'}
                             >
-                                {muted ? '🔇' : '🎙️'}
-                                <span>{muted ? 'Unmute' : 'Mute'}</span>
+                                {muted ? 'Unmute Mic' : 'Mute Mic'}
                             </button>
-                            <button className="voice-btn voice-btn--leave flex-1" onClick={this.leaveVoice} title="Leave call">
-                                📵 <span>Leave</span>
+                            <button className="t-btn-sm t-btn-sm--danger flex-1" onClick={this.leaveVoice}>
+                                Leave Voice
                             </button>
                         </div>
-                        
-                        {/* Status bar showing if others are speaking */}
+
                         {peerCount > 0 && (
                              <div className="text-xs text-secondary mt-1 flex justify-between items-center px-1">
-                                 <span>{peerCount} other{peerCount > 1 ? 's' : ''} connected</span>
+                                 <span>{peerCount} participant{peerCount > 1 ? 's' : ''} connected</span>
                                  {Object.keys(speakingPeers).some(id => id !== 'local' && speakingPeers[id]) && (
-                                     <span className="text-success animate-pulse flex items-center gap-1">
-                                        🗣️ Someone is speaking
+                                     <span className="text-success font-semibold">
+                                        Audio Active
                                      </span>
                                  )}
                              </div>
@@ -434,7 +430,7 @@ class VoiceChat extends Component {
                 )}
 
                 {joined && peerCount === 0 && (
-                    <div className="voice-waiting">Waiting for others to join voice...</div>
+                    <div className="voice-waiting">Waiting for other participants...</div>
                 )}
             </div>
         );

@@ -5,6 +5,73 @@
  */
 import { MAX_SQUAD_SIZE, STARTING_PURSE_CR, deduplicatePlayers, round2 } from './fantasyScoring.js';
 
+export const PURSE_OPTIONS_CR = [100, 120, 150];
+export const MAX_SQUAD_OPTIONS = [15, 18, 20, 25];
+export const MIN_COMPULSORY_SQUAD_SIZE = 15;
+
+export const DEFAULT_ROOM_CONFIG = {
+  initialPurse: STARTING_PURSE_CR,
+  maxSquadSize: MAX_SQUAD_SIZE,
+  minSquadSize: MIN_COMPULSORY_SQUAD_SIZE,
+  currency: 'INR',
+  locked: false,
+};
+
+/**
+ * Safely normalize a room's persisted configuration from Firebase.
+ * Always enforces compulsory minimum squad size of 15 players.
+ */
+export function getRoomConfig(roomData = null) {
+  const raw = roomData?.config || {};
+  const parsedPurse = Number(raw.initialPurse ?? roomData?.initialPurse);
+  const initialPurse = PURSE_OPTIONS_CR.includes(parsedPurse) ? parsedPurse : DEFAULT_ROOM_CONFIG.initialPurse;
+
+  const parsedMax = Number(raw.maxSquadSize ?? roomData?.maxSquadSize);
+  const maxSquadSize = MAX_SQUAD_OPTIONS.includes(parsedMax) ? parsedMax : DEFAULT_ROOM_CONFIG.maxSquadSize;
+
+  const statusLocked = !!(roomData?.status && roomData.status !== 'waiting');
+
+  return {
+    initialPurse,
+    maxSquadSize,
+    minSquadSize: MIN_COMPULSORY_SQUAD_SIZE,
+    currency: 'INR',
+    locked: Boolean(raw.locked) || statusLocked,
+    updatedAt: raw.updatedAt || null,
+    updatedBy: raw.updatedBy || null,
+  };
+}
+
+/**
+ * Check whether a user is the Room Creator / Super Administrator allowed to edit room config.
+ */
+export function isRoomCreator(roomData, currentUserUid, isHostFlag = false) {
+  if (roomData?.hostUid && currentUserUid) {
+    return String(roomData.hostUid) === String(currentUserUid);
+  }
+  return Boolean(isHostFlag);
+}
+
+/**
+ * Validate whether all teams have met the compulsory minimum squad size (15 players).
+ */
+export function getIncompleteTeams(teams = [], minSquadSize = MIN_COMPULSORY_SQUAD_SIZE) {
+  return toArray(teams)
+    .map((team) => {
+      const count = toArray(team.players).length;
+      const needed = Math.max(0, minSquadSize - count);
+      return {
+        teamId: team.id,
+        teamName: team.name || `Team ${team.id}`,
+        ownerName: team.ownerName || team.name || 'Owner',
+        squadCount: count,
+        minSquadSize,
+        needed,
+      };
+    })
+    .filter((t) => t.needed > 0);
+}
+
 export const ROUND_TIMER_SEC = 15;
 export const QUICK_BID_INCREMENTS = [
   { label: '+₹25L', value: 0.25 },
@@ -88,7 +155,14 @@ export function isAuthorizedTeamBidder(team, currentUserUid, isSpectator = false
 /**
  * Compute comprehensive, real auction statistics strictly from actual room data.
  */
-export function computeAuctionStatistics(teams = [], playersPool = [], unsoldPlayers = [], startingPurse = STARTING_PURSE_CR) {
+export function computeAuctionStatistics(
+  teams = [],
+  playersPool = [],
+  unsoldPlayers = [],
+  startingPurse = STARTING_PURSE_CR,
+  maxSquadSize = MAX_SQUAD_SIZE,
+  minSquadSize = MIN_COMPULSORY_SQUAD_SIZE
+) {
   const safeTeams = toArray(teams);
   const masterPool = deduplicatePlayers(toArray(playersPool));
 
@@ -126,7 +200,10 @@ export function computeAuctionStatistics(teams = [], playersPool = [], unsoldPla
       teamName: team.name || `Team ${team.id}`,
       ownerName: team.ownerName || team.name || 'Owner',
       playersCount: squad.length,
-      availableSlots: Math.max(0, MAX_SQUAD_SIZE - squad.length),
+      maxSquadSize,
+      minSquadSize,
+      availableSlots: Math.max(0, maxSquadSize - squad.length),
+      minRequired: Math.max(0, minSquadSize - squad.length),
       mainCount,
       reAuctionCount,
       totalPurse: round2(startingPurse),
@@ -249,6 +326,104 @@ export function applyCustomStats(players = [], customStatsMap = null) {
       customStatsUpdatedAt: custom.updatedAt || null,
     };
   });
+}
+
+/**
+ * Return clean 2-letter uppercase initials for a player fallback badge.
+ */
+export function getPlayerInitials(name = '') {
+  const parts = String(name || '').trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return 'PL';
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
+}
+
+/**
+ * Check whether an image URL is a generated placeholder avatar.
+ */
+export function isPlaceholderImage(url = '') {
+  if (!url) return true;
+  return String(url).includes('ui-avatars.com');
+}
+
+/**
+ * Compute real team analytics strictly from squad players and their stored stats.
+ * Returns normalized 0-100 strength scores based on actual recorded performance data.
+ */
+export function computeTeamAnalytics(
+  team,
+  startingPurse = STARTING_PURSE_CR,
+  maxSquadSize = MAX_SQUAD_SIZE,
+  minSquadSize = MIN_COMPULSORY_SQUAD_SIZE
+) {
+  const squad = deduplicatePlayers(toArray(team?.players));
+  const batsmen = squad.filter((p) => p.role === 'Batsman');
+  const bowlers = squad.filter((p) => p.role === 'Bowler');
+  const allRounders = squad.filter((p) => p.role === 'All-rounder');
+  const wicketkeepers = squad.filter((p) => p.role === 'Wicketkeeper');
+  const overseas = squad.filter((p) => p.isOverseas || (p.country && p.country !== 'India'));
+  const indian = squad.length - overseas.length;
+
+  const spent = round2(squad.reduce((s, p) => s + (Number(p.soldPrice) || 0), 0));
+  const remaining = round2(typeof team?.purse === 'number' ? team.purse : startingPurse - spent);
+
+  // Real data-driven strength indicators (0-100) from actual career stats & squad counts
+  const batStatSum = [...batsmen, ...wicketkeepers, ...allRounders].reduce((sum, p) => {
+    const m = Number(p.stats?.matches) || 0;
+    const r = Number(p.stats?.runs) || 0;
+    return sum + (m > 0 ? r / m : 0);
+  }, 0);
+  const bowlStatSum = [...bowlers, ...allRounders].reduce((sum, p) => {
+    const m = Number(p.stats?.matches) || 0;
+    const w = Number(p.stats?.wickets) || 0;
+    return sum + (m > 0 ? w / m : 0);
+  }, 0);
+
+  // Scale realistically against full squad benchmarks (e.g. ~160 avg runs/match across lineup, ~8 avg wkts/match across attack)
+  const battingStrength = Math.min(100, Math.round((batStatSum / 160) * 100));
+  const bowlingStrength = Math.min(100, Math.round((bowlStatSum / 8) * 100));
+  const allRounderStrength = Math.min(100, Math.round((allRounders.length / 4) * 100));
+  const wicketkeepingCoverage = Math.min(100, Math.round((wicketkeepers.length / 2) * 100));
+  const squadCompletion = Math.min(100, Math.round((squad.length / maxSquadSize) * 100));
+
+  // Balance combines coverage across all 4 roles
+  const rolesCovered = [batsmen.length > 0, bowlers.length > 0, allRounders.length > 0, wicketkeepers.length > 0].filter(Boolean).length;
+  const squadBalance = Math.round(((rolesCovered / 4) * 60) + ((squadCompletion / 100) * 40));
+
+  return {
+    squad,
+    counts: {
+      total: squad.length,
+      maxSquadSize,
+      minSquadSize,
+      slotsLeft: Math.max(0, maxSquadSize - squad.length),
+      minRequired: Math.max(0, minSquadSize - squad.length),
+      meetsMinimum: squad.length >= minSquadSize,
+      batsmen: batsmen.length,
+      bowlers: bowlers.length,
+      allRounders: allRounders.length,
+      wicketkeepers: wicketkeepers.length,
+      overseas: overseas.length,
+      indian,
+    },
+    purse: {
+      total: round2(startingPurse),
+      spent,
+      remaining,
+      spendPercent: startingPurse > 0 ? round2(Math.min(100, (spent / startingPurse) * 100)) : 0,
+    },
+    metrics: {
+      battingStrength,
+      bowlingStrength,
+      allRounderStrength,
+      wicketkeepingCoverage,
+      squadCompletion,
+      squadBalance,
+      overseasPercent: squad.length > 0 ? round2((overseas.length / squad.length) * 100) : 0,
+    },
+    avgRunsPerMatch: round2(batStatSum),
+    avgWicketsPerMatch: round2(bowlStatSum),
+  };
 }
 
 /**

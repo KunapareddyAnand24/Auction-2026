@@ -11,15 +11,15 @@ class GameRules extends Component {
                         <div className="flex gap-4 items-start">
                             <div className="w-10 h-10 rounded-full bg-primary flex items-center justify-center font-bold text-xl flex-shrink-0">1</div>
                             <div>
-                                <h3 className="text-lg font-bold text-white mb-1">Squad & Purse</h3>
-                                <p className="text-secondary text-sm">Every franchise starts with a budget of <strong>100 Cr</strong> to assemble a max squad of 18 players. Exhausting your purse disqualifies you from further bidding!</p>
+                                <h3 className="text-lg font-bold text-white mb-1">Configurable Purse &amp; Squad Limits</h3>
+                                <p className="text-secondary text-sm">The Room Creator sets the initial purse (<strong>₹100, ₹120, or ₹150 Cr</strong>) and maximum squad size (<strong>15, 18, 20, or 25 players</strong>) before the auction starts. Every team must reach a compulsory minimum of <strong>15 players</strong>.</p>
                             </div>
                         </div>
                         <div className="flex gap-4 items-start">
                             <div className="w-10 h-10 rounded-full bg-accent text-dark flex items-center justify-center font-bold text-xl flex-shrink-0">2</div>
                             <div>
                                 <h3 className="text-lg font-bold text-white mb-1">15-Second Bidding &amp; Quick Bids</h3>
-                                <p className="text-secondary text-sm">Each player has a <strong>15-second</strong> server-synchronized countdown. Every valid new bid (using <strong>+₹25L, +₹50L, or +₹1Cr</strong>) resets the timer back to <strong>15 seconds</strong>!</p>
+                                <p className="text-secondary text-sm">Each player has a <strong>15-second</strong> server-synchronized countdown. Every valid new bid (using <strong>+₹25L, +₹50L, or +₹1Cr</strong>) automatically resets the countdown to <strong>15 seconds</strong>.</p>
                             </div>
                         </div>
                         <div className="flex gap-4 items-start">

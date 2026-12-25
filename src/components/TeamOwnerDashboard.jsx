@@ -2,18 +2,23 @@ import React, { useState } from 'react';
 import {
   MAX_SQUAD_SIZE,
   STARTING_PURSE_CR,
-  calculateRoleDistribution,
-  deduplicatePlayers,
-  round2,
 } from '../utils/fantasyScoring';
-import { formatINR, groupSquadByRole, toArray } from '../utils/auctionHelpers';
+import {
+  computeTeamAnalytics,
+  MIN_COMPULSORY_SQUAD_SIZE,
+  formatINR,
+  getPlayerInitials,
+  groupSquadByRole,
+  isPlaceholderImage,
+  toArray,
+} from '../utils/auctionHelpers';
 import { exportTeamExcel } from '../utils/excelExport';
 
-const ROLE_SECTIONS = [
-  { key: 'Batsman', label: 'Batsmen', short: 'BAT', color: '#d4af37', icon: '🏏' },
-  { key: 'Bowler', label: 'Bowlers', short: 'BOWL', color: '#4fc3f7', icon: '🎯' },
-  { key: 'All-rounder', label: 'All-rounders', short: 'AR', color: '#a855f7', icon: '⚡' },
-  { key: 'Wicketkeeper', label: 'Wicketkeepers', short: 'WK', color: '#22c55e', icon: '🧤' },
+const ROLE_GROUPS = [
+  { key: 'Batsman', label: 'Batsmen', color: '#D4AF55' },
+  { key: 'Bowler', label: 'Bowlers', color: '#5A9BD5' },
+  { key: 'All-rounder', label: 'All-rounders', color: '#20B982' },
+  { key: 'Wicketkeeper', label: 'Wicketkeepers', color: '#A3AAB8' },
 ];
 
 export default function TeamOwnerDashboard({
@@ -21,15 +26,19 @@ export default function TeamOwnerDashboard({
   myTeamId = null,
   roomCode = null,
   startingPurse = STARTING_PURSE_CR,
+  maxSquadSize = MAX_SQUAD_SIZE,
+  minSquadSize = MIN_COMPULSORY_SQUAD_SIZE,
   onlinePresence = [],
   customStatsMap = null,
 }) {
   const safeTeams = toArray(teams);
-  const defaultSelected = myTeamId && safeTeams.some((t) => String(t.id) === String(myTeamId))
-    ? myTeamId
-    : safeTeams[0]?.id;
+  const defaultTeamId =
+    myTeamId && safeTeams.some((t) => String(t.id) === String(myTeamId))
+      ? myTeamId
+      : safeTeams[0]?.id;
 
-  const [selectedTeamId, setSelectedTeamId] = useState(defaultSelected);
+  const [selectedTeamId, setSelectedTeamId] = useState(defaultTeamId);
+  const [subView, setSubView] = useState('team'); // 'team' | 'compare'
 
   const activeTeam =
     safeTeams.find((t) => String(t.id) === String(selectedTeamId)) ||
@@ -38,226 +47,310 @@ export default function TeamOwnerDashboard({
 
   if (!activeTeam) {
     return (
-      <div className="glass p-8 text-center text-secondary">
-        No teams have joined this auction room yet.
+      <div className="t-card p-10 text-center text-secondary">
+        No franchises have joined this auction room yet.
       </div>
     );
   }
 
-  const squad = deduplicatePlayers(toArray(activeTeam.players));
-  const amountSpent = round2(squad.reduce((sum, p) => sum + (Number(p.soldPrice) || 0), 0));
-  const remainingPurse = round2(
-    typeof activeTeam.purse === 'number' ? activeTeam.purse : startingPurse - amountSpent
-  );
-  const totalPurse = round2(startingPurse);
-  const spendPct = totalPurse > 0 ? Math.min(100, round2((amountSpent / totalPurse) * 100)) : 0;
-  const slotsLeft = Math.max(0, MAX_SQUAD_SIZE - squad.length);
-  const roleDist = calculateRoleDistribution(squad);
-  const grouped = groupSquadByRole(squad);
-
-  const isTeamOnline = (team) => {
-    return onlinePresence.some(
+  const isTeamOnline = (team) =>
+    onlinePresence.some(
       (p) =>
         (p.teamId && String(p.teamId) === String(team.id)) ||
         (team.ownerUid && p.uid && String(p.uid) === String(team.ownerUid))
     );
-  };
+
+  const analyticsByTeam = safeTeams.map((team) => ({
+    team,
+    online: isTeamOnline(team),
+    analytics: computeTeamAnalytics(team, startingPurse, maxSquadSize, minSquadSize),
+  }));
+
+  const selectedAnalytics = computeTeamAnalytics(activeTeam, startingPurse, maxSquadSize, minSquadSize);
+  const grouped = groupSquadByRole(selectedAnalytics.squad);
 
   return (
-    <div className="owner-dashboard animate-fade-in">
-      {/* Team Selector Strip */}
-      <div className="owner-team-tabs">
-        {safeTeams.map((team) => {
-          const isSelected = String(team.id) === String(activeTeam.id);
-          const isMine = String(team.id) === String(myTeamId);
-          const online = isTeamOnline(team);
-          return (
-            <button
-              key={team.id}
-              type="button"
-              className={`owner-team-tab ${isSelected ? 'active' : ''}`}
-              onClick={() => setSelectedTeamId(team.id)}
-            >
-              <span className={`presence-dot ${online ? 'online' : ''}`} title={online ? 'Online' : 'Offline'} />
-              <span className="font-bold">{team.name}</span>
-              {isMine && <span className="mini-tag mini-tag--gold">YOU</span>}
-              <span className="text-xs opacity-75">({toArray(team.players).length}/{MAX_SQUAD_SIZE})</span>
-            </button>
-          );
-        })}
-      </div>
-
-      {/* Selected Team Summary Header */}
-      <div className="glass p-5 mb-5 owner-summary-card">
-        <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4 mb-4">
-          <div>
-            <div className="flex items-center gap-2 flex-wrap">
-              <h3 className="text-2xl font-black text-white">{activeTeam.name}</h3>
-              {String(activeTeam.id) === String(myTeamId) && (
-                <span className="mini-tag mini-tag--gold">YOUR TEAM</span>
-              )}
-              {isTeamOnline(activeTeam) && (
-                <span className="mini-tag mini-tag--green">● ONLINE</span>
-              )}
-            </div>
-            <div className="text-sm text-secondary mt-1">
-              Owner: <strong className="text-white">{activeTeam.ownerName || activeTeam.name}</strong>
-            </div>
-          </div>
-
+    <div className="t-panel-enter">
+      {/* Sub-view Toggle */}
+      <div className="flex justify-between items-center flex-wrap gap-3 mb-4">
+        <div className="t-sub-tabs" style={{ marginBottom: 0 }}>
           <button
             type="button"
-            className="btn btn-primary text-xs py-2 px-4"
-            onClick={() =>
-              exportTeamExcel(safeTeams, activeTeam.id, {
-                roomCode,
-                startingPurse,
-                customStatsMap,
-              })
-            }
+            className={`t-sub-tab ${subView === 'team' ? 't-sub-tab--active' : ''}`}
+            onClick={() => setSubView('team')}
           >
-            Download Squad Excel (.xlsx)
+            Team Detail
+          </button>
+          <button
+            type="button"
+            className={`t-sub-tab ${subView === 'compare' ? 't-sub-tab--active' : ''}`}
+            onClick={() => setSubView('compare')}
+          >
+            Team Comparison ({safeTeams.length})
           </button>
         </div>
 
-        {/* KPI Cards */}
-        <div className="owner-kpi-grid">
-          <div className="owner-kpi-box">
-            <div className="owner-kpi-label">Total Purse</div>
-            <div className="owner-kpi-value text-white">₹{totalPurse.toFixed(2)} Cr</div>
-          </div>
-          <div className="owner-kpi-box">
-            <div className="owner-kpi-label">Amount Spent</div>
-            <div className="owner-kpi-value text-danger">₹{amountSpent.toFixed(2)} Cr</div>
-          </div>
-          <div className="owner-kpi-box owner-kpi-box--highlight">
-            <div className="owner-kpi-label">Remaining Purse</div>
-            <div className="owner-kpi-value text-accent">₹{remainingPurse.toFixed(2)} Cr</div>
-          </div>
-          <div className="owner-kpi-box">
-            <div className="owner-kpi-label">Squad Size</div>
-            <div className="owner-kpi-value text-white">
-              {squad.length} <span className="text-xs text-secondary">/ {MAX_SQUAD_SIZE}</span>
-            </div>
-          </div>
-          <div className="owner-kpi-box">
-            <div className="owner-kpi-label">Available Slots</div>
-            <div className="owner-kpi-value text-success">{slotsLeft}</div>
-          </div>
-          <div className="owner-kpi-box">
-            <div className="owner-kpi-label">Indian / Overseas</div>
-            <div className="owner-kpi-value text-white">
-              {roleDist.indian} <span className="text-xs text-secondary">IND</span> · {roleDist.overseas} <span className="text-xs text-secondary">OS</span>
-            </div>
-          </div>
-        </div>
-
-        {/* Budget Progress Bar */}
-        <div className="mt-4">
-          <div className="flex justify-between text-xs text-secondary mb-1">
-            <span>Budget Utilization</span>
-            <span className="font-bold text-accent">{spendPct.toFixed(1)}% spent</span>
-          </div>
-          <div className="stat-bar-track">
-            <div
-              className="stat-bar-fill"
-              style={{
-                width: `${spendPct}%`,
-                background: spendPct > 85 ? 'linear-gradient(90deg,#f97316,#ef4444)' : 'linear-gradient(90deg,#d4af37,#00d084)',
-              }}
-            />
-          </div>
-        </div>
-
-        {/* Role Distribution Chips */}
-        <div className="flex flex-wrap gap-2 mt-4">
-          <span className="role-dist-chip" style={{ borderColor: '#d4af37', color: '#d4af37' }}>
-            Batsmen: <strong>{roleDist.batsmen}</strong>
-          </span>
-          <span className="role-dist-chip" style={{ borderColor: '#4fc3f7', color: '#4fc3f7' }}>
-            Bowlers: <strong>{roleDist.bowlers}</strong>
-          </span>
-          <span className="role-dist-chip" style={{ borderColor: '#a855f7', color: '#a855f7' }}>
-            All-rounders: <strong>{roleDist.allRounders}</strong>
-          </span>
-          <span className="role-dist-chip" style={{ borderColor: '#22c55e', color: '#22c55e' }}>
-            Wicketkeepers: <strong>{roleDist.wicketkeepers}</strong>
-          </span>
-          <span className="role-dist-chip" style={{ borderColor: 'rgba(255,255,255,0.2)', color: '#fff' }}>
-            Indian: <strong>{roleDist.indian}</strong>
-          </span>
-          <span className="role-dist-chip" style={{ borderColor: '#38bdf8', color: '#38bdf8' }}>
-            Overseas: <strong>{roleDist.overseas}</strong>
-          </span>
-        </div>
+        <button
+          type="button"
+          className="t-btn-sm t-btn-sm--gold"
+          onClick={() =>
+            exportTeamExcel(safeTeams, activeTeam.id, {
+              roomCode,
+              startingPurse,
+              maxSquadSize,
+              minSquadSize,
+              customStatsMap,
+            })
+          }
+        >
+          Export {activeTeam.name} Excel
+        </button>
       </div>
 
-      {/* 4 Separate Squad Visualization Sections */}
-      <div className="squad-role-sections-grid">
-        {ROLE_SECTIONS.map((sec) => {
-          const rolePlayers = grouped[sec.key] || [];
-          const roleSpend = round2(rolePlayers.reduce((s, p) => s + (Number(p.soldPrice) || 0), 0));
+      {/* Team Overview Cards Grid */}
+      <div className="t-team-overview-grid">
+        {analyticsByTeam.map(({ team, online, analytics }) => {
+          const isSelected = String(team.id) === String(activeTeam.id);
+          const isMine = String(team.id) === String(myTeamId);
           return (
             <div
-              key={sec.key}
-              className="glass squad-role-card"
-              style={{ borderTop: `3px solid ${sec.color}` }}
+              key={team.id}
+              role="button"
+              tabIndex={0}
+              className={`t-team-overview-card ${isSelected && subView === 'team' ? 't-team-overview-card--selected' : ''}`}
+              onClick={() => {
+                setSelectedTeamId(team.id);
+                setSubView('team');
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  setSelectedTeamId(team.id);
+                  setSubView('team');
+                }
+              }}
             >
-              <div className="squad-role-header">
-                <div className="flex items-center gap-2">
-                  <span>{sec.icon}</span>
-                  <span className="font-black uppercase tracking-wider text-sm" style={{ color: sec.color }}>
-                    {sec.label}
-                  </span>
+              <div className="flex justify-between items-start gap-2">
+                <div className="min-w-0">
+                  <div className="font-bold text-primary text-sm flex items-center gap-2">
+                    <span className={`t-status-dot ${online ? 't-status-dot--live' : ''}`} />
+                    <span className="truncate">{team.name}</span>
+                  </div>
+                  <div className="text-xs text-secondary truncate mt-0.5">
+                    Owner: {team.ownerName || team.name}
+                  </div>
                 </div>
-                <div className="text-xs text-secondary">
-                  <strong className="text-white">{rolePlayers.length}</strong> ·{' '}
-                  <strong style={{ color: sec.color }}>₹{roleSpend.toFixed(2)} Cr</strong>
-                </div>
+                {isMine && <span className="t-pill t-pill--gold">YOU</span>}
               </div>
 
-              {rolePlayers.length === 0 ? (
-                <div className="text-xs text-secondary italic py-5 text-center">
-                  No {sec.label.toLowerCase()} purchased yet
+              <div className="t-to-metrics">
+                <div>
+                  <div className="t-to-metric-label">Purse Left</div>
+                  <div className="t-to-metric-val text-accent">{formatINR(analytics.purse.remaining)}</div>
                 </div>
-              ) : (
-                <div className="squad-role-list">
-                  {rolePlayers
-                    .slice()
-                    .sort((a, b) => (Number(b.soldPrice) || 0) - (Number(a.soldPrice) || 0))
-                    .map((p) => {
-                      const isOS = p.isOverseas || (p.country && p.country !== 'India');
-                      return (
-                        <div key={p.id || p.name} className="squad-player-item">
-                          <div className="min-w-0 flex-1">
-                            <div className="font-bold text-sm text-white truncate flex items-center gap-1.5">
-                              <span>{p.name}</span>
-                              {isOS && <span className="mini-tag mini-tag--blue">OS</span>}
-                              {p.auctionStatus === 'Re-Auctioned' && (
-                                <span className="mini-tag mini-tag--purple">RE</span>
-                              )}
-                            </div>
-                            <div className="text-xs text-secondary truncate">
-                              {p.iplTeam || 'IPL'} · {p.country || 'India'}
-                            </div>
-                          </div>
-                          <div className="text-right flex-shrink-0">
-                            <div className="font-black text-sm" style={{ color: sec.color }}>
-                              {formatINR(p.soldPrice)}
-                            </div>
-                            <div className="text-[10px] text-secondary">
-                              Base {formatINR(p.basePrice || 0.25)}
-                            </div>
-                          </div>
-                        </div>
-                      );
-                    })}
+                <div>
+                  <div className="t-to-metric-label">Spent</div>
+                  <div className="t-to-metric-val">{formatINR(analytics.purse.spent)}</div>
                 </div>
-              )}
+                <div>
+                  <div className="t-to-metric-label">Squad</div>
+                  <div className="t-to-metric-val">{analytics.counts.total}/{maxSquadSize}</div>
+                </div>
+                <div>
+                  <div className="t-to-metric-label">Total Purse</div>
+                  <div className="t-to-metric-val">{formatINR(analytics.purse.total)}</div>
+                </div>
+                <div>
+                  <div className="t-to-metric-label">Slots Open</div>
+                  <div className="t-to-metric-val text-success">{analytics.counts.slotsLeft}</div>
+                </div>
+                <div>
+                  <div className="t-to-metric-label">Overseas</div>
+                  <div className="t-to-metric-val">{analytics.counts.overseas}</div>
+                </div>
+              </div>
             </div>
           );
         })}
       </div>
+
+      {/* SUBVIEW 1: SELECTED TEAM DEDICATED DASHBOARD */}
+      {subView === 'team' && (
+        <div className="t-panel-enter">
+          {/* Selected Team Header & Analytics */}
+          <div className="t-card mb-5">
+            <div className="t-card-header">
+              <div>
+                <div className="t-card-title">Franchise Analytics — {activeTeam.name}</div>
+                <div className="text-xs text-secondary mt-0.5">
+                  Owner: {activeTeam.ownerName || activeTeam.name} · Total Purse {formatINR(selectedAnalytics.purse.total)} · Spent {formatINR(selectedAnalytics.purse.spent)} · Remaining {formatINR(selectedAnalytics.purse.remaining)}
+                </div>
+              </div>
+              <span className="t-pill t-pill--neutral">
+                {selectedAnalytics.counts.indian} IND · {selectedAnalytics.counts.overseas} OS
+              </span>
+            </div>
+            <div className="t-card-body">
+              <div className="t-analytics-grid">
+                {[
+                  { label: 'Batting Strength', value: selectedAnalytics.metrics.battingStrength, note: `${selectedAnalytics.avgRunsPerMatch} combined runs/match`, color: '#D4AF55' },
+                  { label: 'Bowling Strength', value: selectedAnalytics.metrics.bowlingStrength, note: `${selectedAnalytics.avgWicketsPerMatch} combined wkts/match`, color: '#20B982' },
+                  { label: 'All-Rounder Strength', value: selectedAnalytics.metrics.allRounderStrength, note: `${selectedAnalytics.counts.allRounders} all-rounders`, color: '#5A9BD5' },
+                  { label: 'Wicketkeeping Coverage', value: selectedAnalytics.metrics.wicketkeepingCoverage, note: `${selectedAnalytics.counts.wicketkeepers} wicketkeepers`, color: '#A3AAB8' },
+                  { label: 'Overseas Distribution', value: Math.round(selectedAnalytics.metrics.overseasPercent), note: `${selectedAnalytics.counts.overseas} of ${selectedAnalytics.counts.total} players`, color: '#E05252' },
+                  { label: 'Squad Composition', value: selectedAnalytics.metrics.squadCompletion, note: `${selectedAnalytics.counts.total}/${maxSquadSize} slots filled${selectedAnalytics.counts.minRequired > 0 ? ` · ${selectedAnalytics.counts.minRequired} needed for min ${minSquadSize}` : ` · min ${minSquadSize} met`}`, color: '#D4AF55' },
+                ].map((item) => (
+                  <div key={item.label} className="t-mini-stat" style={{ padding: '12px' }}>
+                    <div className="flex justify-between items-baseline mb-2">
+                      <span className="t-mini-stat-label">{item.label}</span>
+                      <strong className="text-sm font-extrabold text-primary">{item.value}%</strong>
+                    </div>
+                    <div className="t-progress-track">
+                      <div
+                        className="t-progress-fill"
+                        style={{ width: `${item.value}%`, background: item.color }}
+                      />
+                    </div>
+                    <div className="text-[11px] text-secondary mt-1.5">{item.note}</div>
+                  </div>
+                ))}
+              </div>
+
+              {/* Budget Utilization Bar */}
+              <div className="pt-3 border-t border-white/10">
+                <div className="flex justify-between text-xs text-secondary mb-1.5">
+                  <span>Budget Utilization</span>
+                  <strong className="text-accent">{selectedAnalytics.purse.spendPercent.toFixed(1)}% spent ({formatINR(selectedAnalytics.purse.spent)} of {formatINR(selectedAnalytics.purse.total)})</strong>
+                </div>
+                <div className="t-progress-track" style={{ height: '8px' }}>
+                  <div
+                    className="t-progress-fill"
+                    style={{
+                      width: `${selectedAnalytics.purse.spendPercent}%`,
+                      background: selectedAnalytics.purse.spendPercent > 85 ? '#E05252' : '#D4AF55',
+                    }}
+                  />
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* 4 Separate Squad Sections */}
+          <div className="t-squad-grid">
+            {ROLE_GROUPS.map((group) => {
+              const rolePlayers = grouped[group.key] || [];
+              return (
+                <div key={group.key} className="t-card" style={{ borderTop: `2px solid ${group.color}` }}>
+                  <div className="t-card-header">
+                    <span className="t-card-title" style={{ color: group.color }}>{group.label}</span>
+                    <span className="text-xs text-secondary font-bold">{rolePlayers.length}</span>
+                  </div>
+                  <div className="t-card-body flex flex-col gap-2" style={{ maxHeight: '340px', overflowY: 'auto' }}>
+                    {rolePlayers.length === 0 ? (
+                      <div className="text-xs text-secondary py-6 text-center">
+                        No {group.label.toLowerCase()} acquired yet.
+                      </div>
+                    ) : (
+                      rolePlayers
+                        .slice()
+                        .sort((a, b) => (Number(b.soldPrice) || 0) - (Number(a.soldPrice) || 0))
+                        .map((p) => {
+                          const hasRealImg = !isPlaceholderImage(p.image);
+                          const isOS = p.isOverseas || (p.country && p.country !== 'India');
+                          return (
+                            <div key={p.id || p.name} className="t-squad-player-card">
+                              {hasRealImg ? (
+                                <img src={p.image} alt={p.name} className="t-player-thumb" />
+                              ) : (
+                                <div className="t-player-thumb flex items-center justify-center text-xs font-extrabold text-secondary">
+                                  {getPlayerInitials(p.name)}
+                                </div>
+                              )}
+                              <div className="min-w-0 flex-1">
+                                <div className="font-bold text-sm text-primary truncate">{p.name}</div>
+                                <div className="text-[11px] text-secondary truncate">
+                                  {p.role} · {p.country || 'India'} {isOS ? '(OS)' : '(IND)'}
+                                </div>
+                              </div>
+                              <div className="text-right flex-shrink-0">
+                                <div className="font-extrabold text-sm text-accent">{formatINR(p.soldPrice)}</div>
+                                <div className="text-[10px] text-secondary">
+                                  {p.auctionStatus === 'Re-Auctioned' ? 'Re-Auction' : 'Sold'}
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        })
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* SUBVIEW 2: TEAM COMPARISON TABLE */}
+      {subView === 'compare' && (
+        <div className="t-card t-panel-enter">
+          <div className="t-card-header">
+            <span className="t-card-title">Franchise Comparison Matrix</span>
+            <span className="text-xs text-secondary">Live values from auction database</span>
+          </div>
+          <div className="t-table-wrap">
+            <table className="t-table">
+              <thead>
+                <tr>
+                  <th>Team</th>
+                  <th>Owner</th>
+                  <th className="text-center">Squad Size</th>
+                  <th className="text-right">Total Spending</th>
+                  <th className="text-right">Remaining Purse</th>
+                  <th className="text-center">Batting Strength</th>
+                  <th className="text-center">Bowling Strength</th>
+                  <th className="text-center">Squad Balance</th>
+                  <th className="text-center">IND / OS</th>
+                </tr>
+              </thead>
+              <tbody>
+                {analyticsByTeam
+                  .slice()
+                  .sort((a, b) => b.analytics.metrics.squadBalance - a.analytics.metrics.squadBalance)
+                  .map(({ team, analytics }) => (
+                    <tr key={team.id}>
+                      <td className="font-bold">{team.name}</td>
+                      <td className="text-secondary text-xs">{team.ownerName || team.name}</td>
+                      <td className="text-center">{analytics.counts.total}/{maxSquadSize}</td>
+                      <td className="text-right text-primary font-semibold">{formatINR(analytics.purse.spent)}</td>
+                      <td className="text-right text-accent font-bold">{formatINR(analytics.purse.remaining)}</td>
+                      <td className="text-center">
+                        <div className="flex items-center justify-center gap-2">
+                          <div className="t-progress-track" style={{ width: '64px' }}>
+                            <div className="t-progress-fill" style={{ width: `${analytics.metrics.battingStrength}%`, background: '#D4AF55' }} />
+                          </div>
+                          <span className="text-xs">{analytics.metrics.battingStrength}%</span>
+                        </div>
+                      </td>
+                      <td className="text-center">
+                        <div className="flex items-center justify-center gap-2">
+                          <div className="t-progress-track" style={{ width: '64px' }}>
+                            <div className="t-progress-fill" style={{ width: `${analytics.metrics.bowlingStrength}%`, background: '#20B982' }} />
+                          </div>
+                          <span className="text-xs">{analytics.metrics.bowlingStrength}%</span>
+                        </div>
+                      </td>
+                      <td className="text-center">
+                        <span className="t-pill t-pill--gold">{analytics.metrics.squadBalance}%</span>
+                      </td>
+                      <td className="text-center text-xs text-secondary">
+                        {analytics.counts.indian} / {analytics.counts.overseas}
+                      </td>
+                    </tr>
+                  ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

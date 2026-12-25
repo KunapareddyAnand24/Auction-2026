@@ -2,8 +2,20 @@ import React, { Component } from 'react';
 import { ref, set, runTransaction, onValue, onDisconnect, get } from 'firebase/database';
 import { db } from '../firebase';
 import playersData, { PLAYER_SETS } from '../data/playersData';
-import { STARTING_PURSE_CR, deduplicatePlayers } from '../utils/fantasyScoring';
-import { buildInviteLink, getPresenceSessionId, makeActivityEntry, toArray } from '../utils/auctionHelpers';
+import { deduplicatePlayers } from '../utils/fantasyScoring';
+import {
+  DEFAULT_ROOM_CONFIG,
+  MIN_COMPULSORY_SQUAD_SIZE,
+  PURSE_OPTIONS_CR,
+  MAX_SQUAD_OPTIONS,
+  buildInviteLink,
+  getPresenceSessionId,
+  getRoomConfig,
+  isRoomCreator,
+  makeActivityEntry,
+  toArray,
+} from '../utils/auctionHelpers';
+import RoomConfigPanel from './RoomConfigPanel';
 
 class RoomPage extends Component {
   state = {
@@ -12,6 +24,12 @@ class RoomPage extends Component {
     hostTeamName: '',
     joinTeamName: '',
     maxTeams: 4,
+    draftConfig: { ...DEFAULT_ROOM_CONFIG },
+    lobbyConfig: { ...DEFAULT_ROOM_CONFIG },
+    lobbyHostUid: null,
+    lobbyStatus: 'waiting',
+    savingConfig: false,
+    configSavedNotice: '',
     isCreating: true,
     inLobby: false,
     activeRoomCode: '',
@@ -24,6 +42,7 @@ class RoomPage extends Component {
   };
 
   lobbyListener = null;
+  lobbyRoomListener = null;
   presenceListener = null;
   connectedListener = null;
 
@@ -39,6 +58,7 @@ class RoomPage extends Component {
 
   componentWillUnmount() {
     if (this.lobbyListener) this.lobbyListener();
+    if (this.lobbyRoomListener) this.lobbyRoomListener();
     if (this.presenceListener) this.presenceListener();
     if (this.connectedListener) this.connectedListener();
   }
@@ -68,7 +88,6 @@ class RoomPage extends Component {
     this.setState({ maxTeams });
   };
 
-  // Uses ALL unique players from the permanent master player list organized by set (no duplicates, no additions)
   buildPermanentPool = () => {
     const uniquePlayers = deduplicatePlayers(playersData);
     const setNums = [1, 2, 3, 4];
@@ -113,9 +132,17 @@ class RoomPage extends Component {
       }
     });
 
-    if (this.lobbyListener) this.lobbyListener();
-    this.lobbyListener = onValue(ref(db, `rooms/${code}/teams`), (snap) => {
-      this.setState({ lobbyTeams: toArray(snap.val()) });
+    if (this.lobbyRoomListener) this.lobbyRoomListener();
+    this.lobbyRoomListener = onValue(ref(db, `rooms/${code}`), (snap) => {
+      const data = snap.val();
+      if (!data) return;
+      const cfg = getRoomConfig(data);
+      this.setState({
+        lobbyTeams: toArray(data.teams),
+        lobbyConfig: cfg,
+        lobbyHostUid: data.hostUid || null,
+        lobbyStatus: data.status || 'waiting',
+      });
     });
 
     if (this.presenceListener) this.presenceListener();
@@ -124,8 +151,72 @@ class RoomPage extends Component {
     });
   };
 
+  handleSaveLobbyConfig = async (nextConfig) => {
+    const { activeRoomCode } = this.state;
+    if (!db || !activeRoomCode) return;
+
+    const validPurse = PURSE_OPTIONS_CR.includes(Number(nextConfig.initialPurse)) ? Number(nextConfig.initialPurse) : DEFAULT_ROOM_CONFIG.initialPurse;
+    const validMax = MAX_SQUAD_OPTIONS.includes(Number(nextConfig.maxSquadSize)) ? Number(nextConfig.maxSquadSize) : DEFAULT_ROOM_CONFIG.maxSquadSize;
+
+    this.setState({ savingConfig: true, configSavedNotice: '', error: '' });
+    try {
+      const roomRef = ref(db, `rooms/${activeRoomCode}`);
+      let rejected = '';
+      const result = await runTransaction(roomRef, (current) => {
+        if (!current) return current;
+        if (!isRoomCreator(current, this.props.userUid, !this.state.isSpectatorJoin && this.props.isHost)) {
+          rejected = 'Only the Room Creator can modify room configuration.';
+          return;
+        }
+        if (current.status !== 'waiting' || current.config?.locked) {
+          rejected = 'Configuration is locked because the main auction has already begun.';
+          return;
+        }
+
+        current.config = {
+          initialPurse: validPurse,
+          maxSquadSize: validMax,
+          minSquadSize: MIN_COMPULSORY_SQUAD_SIZE,
+          currency: 'INR',
+          locked: false,
+          updatedAt: new Date().toISOString(),
+          updatedBy: this.props.userName || 'Room Creator',
+        };
+
+        // Re-allocate purse to every participating team before auction starts
+        if (Array.isArray(current.teams)) {
+          current.teams = current.teams.map((t) => ({
+            ...t,
+            purse: toArray(t.players).length === 0 ? validPurse : t.purse,
+          }));
+        }
+
+        if (!current.activity) current.activity = {};
+        current.activity[`cfg_${Date.now()}`] = makeActivityEntry(
+          'system',
+          `Room configuration updated: ₹${validPurse} Cr purse, squad ${MIN_COMPULSORY_SQUAD_SIZE}–${validMax} players`
+        );
+        return current;
+      });
+
+      if (!result.committed && rejected) {
+        this.setState({ error: rejected, savingConfig: false });
+        return;
+      }
+
+      this.setState({
+        savingConfig: false,
+        configSavedNotice: `Saved: ₹${validPurse} Cr purse allocated to all teams · Squad ${MIN_COMPULSORY_SQUAD_SIZE}–${validMax} players`,
+      });
+      setTimeout(() => this.setState({ configSavedNotice: '' }), 3500);
+    } catch (err) {
+      console.error('Save config error:', err);
+      this.setState({ error: `Failed to save configuration: ${err.message}`, savingConfig: false });
+    }
+  };
+
   handleCreateRoom = async () => {
-    const { roomCode, hostTeamName, maxTeams } = this.state;
+    const { roomCode, hostTeamName, maxTeams, draftConfig } = this.state;
 
     if (!roomCode) {
       this.setState({ error: 'Please generate a room code first.' });
@@ -136,7 +227,24 @@ class RoomPage extends Component {
       return;
     }
 
+    const initialPurse = PURSE_OPTIONS_CR.includes(Number(draftConfig.initialPurse))
+      ? Number(draftConfig.initialPurse)
+      : DEFAULT_ROOM_CONFIG.initialPurse;
+    const maxSquadSize = MAX_SQUAD_OPTIONS.includes(Number(draftConfig.maxSquadSize))
+      ? Number(draftConfig.maxSquadSize)
+      : DEFAULT_ROOM_CONFIG.maxSquadSize;
+
     const ownerName = this.props.userName || hostTeamName.trim();
+    const roomConfig = {
+      initialPurse,
+      maxSquadSize,
+      minSquadSize: MIN_COMPULSORY_SQUAD_SIZE,
+      currency: 'INR',
+      locked: false,
+      updatedAt: new Date().toISOString(),
+      updatedBy: ownerName,
+    };
+
     const teams = [
       {
         id: 1,
@@ -144,7 +252,7 @@ class RoomPage extends Component {
         ownerName,
         ownerUid: this.props.userUid || null,
         ownerEmail: this.props.userEmail || null,
-        purse: STARTING_PURSE_CR,
+        purse: initialPurse,
         players: [],
       },
     ];
@@ -159,9 +267,9 @@ class RoomPage extends Component {
       const orderedPool = this.buildPermanentPool();
       const inviteLink = buildInviteLink(roomCode);
 
-      const roomRef = ref(db, `rooms/${roomCode}`);
-      await set(roomRef, {
+      await set(ref(db, `rooms/${roomCode}`), {
         teams,
+        config: roomConfig,
         maxAllowedTeams: maxTeams,
         hostUid: this.props.userUid || null,
         hostName: ownerName,
@@ -179,7 +287,10 @@ class RoomPage extends Component {
         auctionRound: 'main',
         createdAt: new Date().toISOString(),
         activity: {
-          init: makeActivityEntry('system', `Room ${roomCode} created by ${ownerName} (${hostTeamName.trim()})`),
+          init: makeActivityEntry(
+            'system',
+            `Room ${roomCode} created by ${ownerName} (₹${initialPurse} Cr purse, ${MIN_COMPULSORY_SQUAD_SIZE}–${maxSquadSize} squad)`
+          ),
         },
       });
 
@@ -194,6 +305,8 @@ class RoomPage extends Component {
         inLobby: true,
         activeRoomCode: roomCode,
         lobbyTeams: teams,
+        lobbyConfig: roomConfig,
+        lobbyHostUid: this.props.userUid || null,
         isSpectatorJoin: false,
         busy: false,
       });
@@ -230,12 +343,12 @@ class RoomPage extends Component {
         return;
       }
 
+      const existingSnap = snap.val();
       const ownerName = this.props.userName || cleanTeamName || 'Spectator';
 
       if (asSpectator) {
-        const existingData = snap.val();
         this.props.setRoomCode(cleanCode);
-        this.props.setTeams(existingData.teams || []);
+        this.props.setTeams(existingSnap.teams || []);
         this.props.setMyTeamId(null);
         this.props.setIsHost(false);
         this.props.setIsSpectator?.(true);
@@ -244,23 +357,22 @@ class RoomPage extends Component {
         this.setState({
           inLobby: true,
           activeRoomCode: cleanCode,
-          lobbyTeams: toArray(existingData.teams),
+          lobbyTeams: toArray(existingSnap.teams),
+          lobbyConfig: getRoomConfig(existingSnap),
+          lobbyHostUid: existingSnap.hostUid || null,
           isSpectatorJoin: true,
           busy: false,
         });
         this.attachLobbyPresence(cleanCode, 'Spectator', null, false, true);
-        if (existingData.status === 'active') {
-          this.props.setView('auction');
-        } else if (existingData.status === 'unsoldAuction') {
-          this.props.setView('unsoldAuction');
-        } else if (existingData.status === 'finished') {
-          this.props.setView('results');
-        }
+        if (existingSnap.status === 'active') this.props.setView('auction');
+        else if (existingSnap.status === 'unsoldAuction') this.props.setView('unsoldAuction');
+        else if (existingSnap.status === 'finished') this.props.setView('results');
         return;
       }
 
       let joinedTeamId = null;
       let finalTeams = [];
+      let finalConfig = getRoomConfig(existingSnap);
       let rejectReason = '';
       let isReturningHost = false;
 
@@ -268,8 +380,9 @@ class RoomPage extends Component {
         if (!currentData) return currentData;
         if (!currentData.teams) currentData.teams = [];
         const maxAllowed = currentData.maxAllowedTeams || 10;
+        const roomCfg = getRoomConfig(currentData);
+        finalConfig = roomCfg;
 
-        // Reconnect by matching ownerUid or case-insensitive team name
         const existingTeam = currentData.teams.find(
           (t) =>
             (this.props.userUid && t.ownerUid && String(t.ownerUid) === String(this.props.userUid)) ||
@@ -300,6 +413,7 @@ class RoomPage extends Component {
           return;
         }
 
+        // Allocate the room's configured initial purse automatically
         joinedTeamId = currentData.teams.length + 1;
         const newTeam = {
           id: joinedTeamId,
@@ -307,14 +421,14 @@ class RoomPage extends Component {
           ownerName,
           ownerUid: this.props.userUid || null,
           ownerEmail: this.props.userEmail || null,
-          purse: STARTING_PURSE_CR,
+          purse: roomCfg.initialPurse,
           players: [],
         };
         currentData.teams.push(newTeam);
         if (!currentData.activity) currentData.activity = {};
         currentData.activity[`join_${Date.now()}`] = makeActivityEntry(
           'join',
-          `${ownerName} joined with ${cleanTeamName}`
+          `${ownerName} joined with ${cleanTeamName} (₹${roomCfg.initialPurse} Cr purse)`
         );
         finalTeams = currentData.teams;
         return currentData;
@@ -332,24 +446,17 @@ class RoomPage extends Component {
       this.props.setIsSpectator?.(false);
       if (this.props.clearPendingInvite) this.props.clearPendingInvite();
 
-      const freshStatus = snap.val()?.status;
-      if (freshStatus === 'active') {
-        this.props.setView('auction');
-        return;
-      }
-      if (freshStatus === 'unsoldAuction') {
-        this.props.setView('unsoldAuction');
-        return;
-      }
-      if (freshStatus === 'finished') {
-        this.props.setView('results');
-        return;
-      }
+      const freshStatus = existingSnap?.status;
+      if (freshStatus === 'active') { this.props.setView('auction'); return; }
+      if (freshStatus === 'unsoldAuction') { this.props.setView('unsoldAuction'); return; }
+      if (freshStatus === 'finished') { this.props.setView('results'); return; }
 
       this.setState({
         inLobby: true,
         activeRoomCode: cleanCode,
         lobbyTeams: finalTeams,
+        lobbyConfig: finalConfig,
+        lobbyHostUid: existingSnap.hostUid || null,
         isSpectatorJoin: false,
         busy: false,
       });
@@ -361,105 +468,122 @@ class RoomPage extends Component {
   };
 
   renderLobby() {
-    const { activeRoomCode, lobbyTeams, lobbyPresence, isSpectatorJoin, copiedField } = this.state;
+    const {
+      activeRoomCode,
+      lobbyTeams,
+      lobbyPresence,
+      isSpectatorJoin,
+      copiedField,
+      lobbyConfig,
+      lobbyHostUid,
+      lobbyStatus,
+      savingConfig,
+      configSavedNotice,
+      error,
+    } = this.state;
     const inviteLink = buildInviteLink(activeRoomCode);
     const spectators = lobbyPresence.filter((p) => p.isSpectator);
+    const canEditConfig =
+      !isSpectatorJoin &&
+      isRoomCreator({ hostUid: lobbyHostUid }, this.props.userUid, lobbyTeams[0]?.ownerUid === this.props.userUid || !lobbyHostUid);
+    const isLocked = lobbyConfig.locked || lobbyStatus !== 'waiting';
 
     return (
-      <div className="container animate-fade-in max-w-2xl mx-auto">
-        <div className="glass p-8">
-          <div className="text-center mb-6">
-            <div className="text-xs font-bold uppercase tracking-widest text-accent mb-2">
-              {isSpectatorJoin ? 'Spectator Waiting Lobby' : 'Private Auction Room Ready'}
-            </div>
-            <h2 className="gradient-text text-3xl md:text-4xl font-black tracking-widest">
-              ROOM: {activeRoomCode}
-            </h2>
-            <p className="text-secondary text-sm mt-2">
-              Share this room code or invitation link with team owners to join before starting.
-            </p>
-          </div>
-
-          {/* Shareable Invite Box */}
-          <div className="invite-link-box mb-6">
-            <div className="flex flex-col sm:flex-row gap-2 items-stretch sm:items-center">
-              <input
-                type="text"
-                readOnly
-                value={inviteLink}
-                className="text-xs font-mono flex-1"
-                onFocus={(e) => e.target.select()}
-              />
-              <button
-                type="button"
-                className="btn btn-outline text-xs py-2 px-4"
-                onClick={() => this.copyText(activeRoomCode, 'code')}
-              >
-                {copiedField === 'code' ? 'Copied Code!' : 'Copy Code'}
-              </button>
-              <button
-                type="button"
-                className="btn btn-primary text-xs py-2 px-4"
-                onClick={() => this.copyText(inviteLink, 'link')}
-              >
-                {copiedField === 'link' ? 'Copied Link!' : 'Copy Invite Link'}
-              </button>
-            </div>
-          </div>
-
-          {/* Joined Teams */}
-          <div className="mb-6">
-            <div className="flex justify-between items-center mb-3">
-              <h3 className="text-sm font-black uppercase tracking-widest text-accent">
-                Authorized Teams ({lobbyTeams.length})
-              </h3>
-              <span className="text-xs text-success font-bold">
-                ● {lobbyPresence.length} connected
+      <div className="container animate-fade-in max-w-3xl mx-auto">
+        <div className="flex flex-col gap-5">
+          <div className="t-card">
+            <div className="t-card-header">
+              <div>
+                <div className="t-player-kicker">
+                  {isSpectatorJoin ? 'Spectator Waiting Lobby' : 'Private Auction Room Ready'}
+                </div>
+                <h2 className="text-2xl font-extrabold text-primary tracking-wider">
+                  ROOM: {activeRoomCode}
+                </h2>
+              </div>
+              <span className="t-pill t-pill--live">
+                <span className="t-status-dot t-status-dot--live" />
+                {lobbyPresence.length} connected
               </span>
             </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              {lobbyTeams.map((t) => {
-                const online = lobbyPresence.some(
-                  (p) => (p.teamId && String(p.teamId) === String(t.id)) || (t.ownerUid && p.uid === t.ownerUid)
-                );
-                return (
-                  <div key={t.id} className="glass-panel p-3 flex justify-between items-center border border-white/10">
-                    <div>
-                      <div className="font-bold text-white text-sm flex items-center gap-2">
-                        <span className={`presence-dot ${online ? 'online' : ''}`} />
-                        {t.name}
+
+            <div className="t-card-body">
+              {error && <div className="alert-error mb-4">{error}</div>}
+
+              <div className="invite-link-box mb-5">
+                <div className="flex flex-col sm:flex-row gap-2 items-stretch sm:items-center">
+                  <input
+                    type="text"
+                    readOnly
+                    value={inviteLink}
+                    className="text-xs font-mono flex-1"
+                    onFocus={(e) => e.target.select()}
+                  />
+                  <button type="button" className="t-btn-sm" onClick={() => this.copyText(activeRoomCode, 'code')}>
+                    {copiedField === 'code' ? 'Copied Code' : 'Copy Code'}
+                  </button>
+                  <button type="button" className="t-btn-sm t-btn-sm--gold" onClick={() => this.copyText(inviteLink, 'link')}>
+                    {copiedField === 'link' ? 'Copied Link' : 'Copy Invite Link'}
+                  </button>
+                </div>
+              </div>
+
+              <div className="mb-4">
+                <div className="t-mini-stat-label mb-2">
+                  Authorized Teams ({lobbyTeams.length}) — Purse ₹{lobbyConfig.initialPurse} Cr Each
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  {lobbyTeams.map((t) => {
+                    const online = lobbyPresence.some(
+                      (p) => (p.teamId && String(p.teamId) === String(t.id)) || (t.ownerUid && p.uid === t.ownerUid)
+                    );
+                    return (
+                      <div key={t.id} className="glass-panel p-3 flex justify-between items-center">
+                        <div>
+                          <div className="font-bold text-primary text-sm flex items-center gap-2">
+                            <span className={`t-status-dot ${online ? 't-status-dot--live' : ''}`} />
+                            {t.name}
+                          </div>
+                          <div className="text-xs text-secondary">Owner: {t.ownerName}</div>
+                        </div>
+                        <span className="text-xs font-extrabold text-accent">₹{t.purse} Cr</span>
                       </div>
-                      <div className="text-xs text-secondary">Owner: {t.ownerName}</div>
-                    </div>
-                    <span className="text-xs font-black text-accent">₹{t.purse} Cr</span>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {spectators.length > 0 && (
+                <div className="mb-4">
+                  <div className="t-mini-stat-label mb-2">Spectators ({spectators.length})</div>
+                  <div className="flex flex-wrap gap-2">
+                    {spectators.map((s) => (
+                      <span key={s.sessionId} className="t-pill t-pill--neutral">{s.name}</span>
+                    ))}
                   </div>
-                );
-              })}
+                </div>
+              )}
+
+              <button
+                type="button"
+                className="btn btn-primary w-full py-3 mt-2"
+                onClick={() => this.props.setView('rules')}
+              >
+                Enter Auction Arena
+              </button>
             </div>
           </div>
 
-          {spectators.length > 0 && (
-            <div className="mb-6">
-              <div className="text-xs uppercase tracking-widest text-secondary font-bold mb-2">
-                Spectators Watching ({spectators.length})
-              </div>
-              <div className="flex flex-wrap gap-2">
-                {spectators.map((s) => (
-                  <span key={s.sessionId} className="mini-tag mini-tag--gray">
-                    👁 {s.name}
-                  </span>
-                ))}
-              </div>
-            </div>
-          )}
-
-          <button
-            type="button"
-            className="btn btn-primary w-full py-4 text-md font-black"
-            onClick={() => this.props.setView('rules')}
-          >
-            Enter Auction Arena
-          </button>
+          {/* Room Configuration Panel (Editable by Room Creator until Auction Starts) */}
+          <RoomConfigPanel
+            config={lobbyConfig}
+            canEdit={canEditConfig}
+            isLocked={isLocked}
+            saving={savingConfig}
+            savedNotice={configSavedNotice}
+            onSave={this.handleSaveLobbyConfig}
+            mode="live"
+          />
         </div>
       </div>
     );
@@ -470,20 +594,20 @@ class RoomPage extends Component {
       return this.renderLobby();
     }
 
-    const { isCreating, maxTeams, hostTeamName, joinCode, joinTeamName, copiedField, error, busy } = this.state;
+    const { isCreating, maxTeams, hostTeamName, joinCode, joinTeamName, copiedField, error, busy, draftConfig } = this.state;
     const totalPermanentPlayers = deduplicatePlayers(playersData).length;
     const previewInvite = buildInviteLink(this.state.roomCode);
 
     return (
-      <div className="container animate-fade-in">
+      <div className="container animate-fade-in max-w-2xl mx-auto">
         {!db && (
           <div className="alert-warning">
             <strong className="font-bold text-danger">CRITICAL:</strong>{' '}
             <span className="text-danger">Firebase is not configured. Real-time features will not work.</span>
           </div>
         )}
-        <div className="glass p-6 md:p-10 max-w-lg mx-auto">
-          <div className="flex gap-3 mb-8">
+        <div className="t-card p-6 md:p-8">
+          <div className="flex gap-3 mb-6">
             <button
               className={`btn flex-1 ${isCreating ? 'btn-primary' : 'btn-outline'}`}
               onClick={() => this.setState({ isCreating: true, error: '' })}
@@ -501,96 +625,86 @@ class RoomPage extends Component {
           {error && <div className="alert-error mb-4">{error}</div>}
 
           {isCreating ? (
-            <div className="create-section animate-fade-in">
-              <h2 className="text-2xl mb-4 text-center font-bold">Private Auction Room</h2>
-              <div className="mb-5 text-center">
-                <div className="flex gap-2 justify-center flex-wrap">
-                  <button className="btn btn-outline py-2 px-5" onClick={this.generateRoomCode}>
-                    CODE: <strong className="text-accent">{this.state.roomCode}</strong> ↻
+            <div className="flex flex-col gap-5 t-panel-enter">
+              <div className="flex justify-between items-center flex-wrap gap-2">
+                <div>
+                  <h2 className="text-xl font-extrabold text-primary">Private Auction Room</h2>
+                  <div className="text-xs text-secondary">{totalPermanentPlayers} permanent players · ₹25L base · 15s countdown</div>
+                </div>
+                <div className="flex gap-2">
+                  <button type="button" className="t-btn-sm" onClick={this.generateRoomCode}>
+                    CODE: <strong className="text-accent">{this.state.roomCode}</strong>
                   </button>
-                  <button
-                    className="btn btn-outline py-2 px-4 text-xs"
-                    onClick={() => this.copyText(previewInvite, 'preview')}
-                  >
-                    {copiedField === 'preview' ? 'Copied Link!' : 'Copy Invite Link'}
+                  <button type="button" className="t-btn-sm" onClick={() => this.copyText(previewInvite, 'preview')}>
+                    {copiedField === 'preview' ? 'Copied' : 'Copy Link'}
                   </button>
                 </div>
               </div>
 
-              <div className="mb-5">
-                <label className="text-accent text-xs font-bold tracking-widest uppercase mb-2 block">
-                  Your Team Name
-                </label>
-                <input
-                  type="text"
-                  placeholder="Enter your franchise name"
-                  value={hostTeamName}
-                  onChange={(e) => this.setState({ hostTeamName: e.target.value })}
-                />
-              </div>
-
-              <div className="mb-5">
-                <label className="text-accent text-xs font-bold tracking-widest uppercase mb-2 block">
-                  Maximum Teams Allowed
-                </label>
-                <div className="flex items-center justify-between glass px-4 py-2 mt-2">
-                  <button className="btn-outline px-4 py-1" onClick={() => this.handleMaxTeamsChange('decrement')}>
-                    -
-                  </button>
-                  <span className="text-2xl font-black">{maxTeams}</span>
-                  <button className="btn-outline px-4 py-1" onClick={() => this.handleMaxTeamsChange('increment')}>
-                    +
-                  </button>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="t-mini-stat-label block mb-2">Your Team Name</label>
+                  <input
+                    type="text"
+                    placeholder="Enter franchise name"
+                    value={hostTeamName}
+                    onChange={(e) => this.setState({ hostTeamName: e.target.value })}
+                  />
+                </div>
+                <div>
+                  <label className="t-mini-stat-label block mb-2">Maximum Teams Allowed</label>
+                  <div className="flex items-center justify-between glass-panel px-3 py-1">
+                    <button type="button" className="t-btn-sm" onClick={() => this.handleMaxTeamsChange('decrement')}>-</button>
+                    <span className="text-lg font-extrabold text-primary">{maxTeams}</span>
+                    <button type="button" className="t-btn-sm" onClick={() => this.handleMaxTeamsChange('increment')}>+</button>
+                  </div>
                 </div>
               </div>
 
-              <div className="text-center mb-6">
-                <div className="pool-indicator">
-                  <span className="pool-indicator-dot"></span>
-                  {totalPermanentPlayers} Permanent Master Players · ₹25L Base Price · 15s Timer
-                </div>
-              </div>
+              {/* Room Creator Configuration */}
+              <RoomConfigPanel
+                config={draftConfig}
+                canEdit={true}
+                isLocked={false}
+                onChangeDraft={(cfg) => this.setState({ draftConfig: cfg })}
+                mode="create"
+              />
 
               <button
-                className="btn btn-primary w-full mt-2 py-4 text-md"
+                className="btn btn-primary w-full py-3"
                 onClick={this.handleCreateRoom}
                 disabled={busy}
               >
-                {busy ? 'Creating Room...' : 'Create Game Room'}
+                {busy ? 'Creating Room...' : `Create Room (₹${draftConfig.initialPurse} Cr · Max ${draftConfig.maxSquadSize})`}
               </button>
             </div>
           ) : (
-            <div className="join-section text-center animate-fade-in">
-              <h2 className="text-2xl mb-6 font-bold">Join Existing Room</h2>
-              <div className="mb-5 text-left">
-                <label className="text-accent text-xs font-bold tracking-widest uppercase block mb-2">
-                  Enter 6-Digit Room Code
-                </label>
+            <div className="t-panel-enter">
+              <h2 className="text-xl font-extrabold text-primary mb-5">Join Existing Room</h2>
+              <div className="mb-4">
+                <label className="t-mini-stat-label block mb-2">6-Digit Room Code</label>
                 <input
                   type="text"
                   placeholder="e.g. A1B2C3"
                   maxLength={8}
                   value={joinCode}
                   onChange={(e) => this.setState({ joinCode: e.target.value.toUpperCase() })}
-                  className="text-center text-3xl tracking-widest py-4 font-black"
+                  className="text-center text-2xl tracking-widest py-3 font-extrabold"
                 />
               </div>
 
-              <div className="mb-6 text-left">
-                <label className="text-accent text-xs font-bold tracking-widest uppercase block mb-2">
-                  Your Team Name
-                </label>
+              <div className="mb-6">
+                <label className="t-mini-stat-label block mb-2">Your Team Name</label>
                 <input
                   type="text"
-                  placeholder="Enter your franchise name"
+                  placeholder="Enter franchise name"
                   value={joinTeamName}
                   onChange={(e) => this.setState({ joinTeamName: e.target.value })}
-                  className="py-3"
                 />
               </div>
 
               <button
-                className="btn btn-primary w-full py-4 text-md mb-3"
+                className="btn btn-primary w-full py-3 mb-3"
                 onClick={() => this.handleJoinRoom(false)}
                 disabled={busy}
               >
@@ -598,11 +712,11 @@ class RoomPage extends Component {
               </button>
 
               <button
-                className="btn btn-outline w-full py-3 text-xs"
+                className="btn btn-outline w-full py-3"
                 onClick={() => this.handleJoinRoom(true)}
                 disabled={busy}
               >
-                👁 Watch in Spectator Mode (No Bidding)
+                Watch in Spectator Mode (No Bidding)
               </button>
             </div>
           )}

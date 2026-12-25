@@ -1,6 +1,6 @@
 import * as XLSX from 'xlsx';
-import { calculateTeamLeaderboard, STARTING_PURSE_CR } from './fantasyScoring.js';
-import { computeAuctionStatistics } from './auctionHelpers.js';
+import { calculateTeamLeaderboard, STARTING_PURSE_CR, MAX_SQUAD_SIZE } from './fantasyScoring.js';
+import { computeAuctionStatistics, MIN_COMPULSORY_SQUAD_SIZE } from './auctionHelpers.js';
 
 const CURRENCY_FMT = '"₹"#,##0.00" Cr"';
 const NUMBER_FMT = '#,##0.00';
@@ -61,7 +61,10 @@ function buildTeamSummarySheet(entry, totalTeams) {
     ['Team Name', entry.teamName],
     ['Team Owner', entry.ownerName],
     ['Total Squad Players', entry.totalPlayers],
+    ['Minimum Compulsory Squad', entry.minSquadSize || MIN_COMPULSORY_SQUAD_SIZE],
+    ['Maximum Squad Size', entry.maxSquadSize || MAX_SQUAD_SIZE],
     ['Available Squad Slots', entry.availableSlots],
+    ['Players Needed for Min', entry.minRequired || 0],
     ['Total Purse (₹ Cr)', entry.totalPurse],
     ['Amount Spent (₹ Cr)', entry.amountSpent],
     ['Remaining Purse (₹ Cr)', entry.remainingPurse],
@@ -77,12 +80,15 @@ function buildTeamSummarySheet(entry, totalTeams) {
 
   setCellFormat(ws, 'B6', INT_FMT);
   setCellFormat(ws, 'B7', INT_FMT);
-  setCellFormat(ws, 'B8', CURRENCY_FMT);
-  setCellFormat(ws, 'B9', CURRENCY_FMT);
-  setCellFormat(ws, 'B10', CURRENCY_FMT);
-  setCellFormat(ws, 'B11', INT_FMT);
-  setCellFormat(ws, 'B12', INT_FMT);
-  setCellFormat(ws, 'B13', NUMBER_FMT);
+  setCellFormat(ws, 'B8', INT_FMT);
+  setCellFormat(ws, 'B9', INT_FMT);
+  setCellFormat(ws, 'B10', INT_FMT);
+  setCellFormat(ws, 'B11', CURRENCY_FMT);
+  setCellFormat(ws, 'B12', CURRENCY_FMT);
+  setCellFormat(ws, 'B13', CURRENCY_FMT);
+  setCellFormat(ws, 'B14', INT_FMT);
+  setCellFormat(ws, 'B15', INT_FMT);
+  setCellFormat(ws, 'B16', NUMBER_FMT);
 
   return ws;
 }
@@ -467,12 +473,14 @@ function buildFantasyScoresSheet(leaderboard, roomCode) {
  */
 export function exportTeamExcel(teamsOrEntry, myTeamId = null, options = {}) {
   const startingPurse = options.startingPurse || STARTING_PURSE_CR;
+  const maxSquadSize = options.maxSquadSize || MAX_SQUAD_SIZE;
+  const minSquadSize = options.minSquadSize || MIN_COMPULSORY_SQUAD_SIZE;
   const customStatsMap = options.customStatsMap || null;
   let entry = null;
   let totalTeams = 1;
 
   if (Array.isArray(teamsOrEntry)) {
-    const leaderboard = calculateTeamLeaderboard(teamsOrEntry, startingPurse, customStatsMap);
+    const leaderboard = calculateTeamLeaderboard(teamsOrEntry, startingPurse, customStatsMap, maxSquadSize, minSquadSize);
     totalTeams = leaderboard.length;
     entry = leaderboard.find((t) => String(t.teamId) === String(myTeamId)) || leaderboard[0];
   } else {
@@ -514,17 +522,19 @@ export function exportTeamExcel(teamsOrEntry, myTeamId = null, options = {}) {
  */
 export function exportAllTeamsExcel(teams = [], roomCode = 'ALL', options = {}) {
   const startingPurse = options.startingPurse || STARTING_PURSE_CR;
+  const maxSquadSize = options.maxSquadSize || MAX_SQUAD_SIZE;
+  const minSquadSize = options.minSquadSize || MIN_COMPULSORY_SQUAD_SIZE;
   const customStatsMap = options.customStatsMap || null;
   const playersPool = options.playersPool || [];
   const unsoldPlayers = options.unsoldPlayers || [];
-  const leaderboard = calculateTeamLeaderboard(teams, startingPurse, customStatsMap);
+  const leaderboard = calculateTeamLeaderboard(teams, startingPurse, customStatsMap, maxSquadSize, minSquadSize);
 
   if (leaderboard.length === 0) {
     alert('No teams available to export.');
     return;
   }
 
-  const stats = computeAuctionStatistics(teams, playersPool, unsoldPlayers, startingPurse);
+  const stats = computeAuctionStatistics(teams, playersPool, unsoldPlayers, startingPurse, maxSquadSize, minSquadSize);
   const wb = XLSX.utils.book_new();
   const usedNames = new Set(['auction summary', 'all sold players', 'auction statistics', 'fantasy scores']);
 

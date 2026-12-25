@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { deduplicatePlayers } from '../utils/fantasyScoring';
-import { formatINR, toArray } from '../utils/auctionHelpers';
+import { formatINR, getPlayerInitials, isPlaceholderImage, toArray } from '../utils/auctionHelpers';
 
 export default function PlayerExplorer({
   playersPool = [],
@@ -13,9 +13,10 @@ export default function PlayerExplorer({
 }) {
   const [search, setSearch] = useState('');
   const [franchiseFilter, setFranchiseFilter] = useState('All');
-  const [countryFilter, setCountryFilter] = useState('All');
+  const [nationalityFilter, setNationalityFilter] = useState('All');
   const [roleFilter, setRoleFilter] = useState('All');
   const [statusFilter, setStatusFilter] = useState('All');
+  const [sortBy, setSortBy] = useState('name-asc');
   const [historyPlayer, setHistoryPlayer] = useState(null);
 
   const enrichedPlayers = useMemo(() => {
@@ -50,7 +51,7 @@ export default function PlayerExplorer({
 
       let status = 'Available';
       if (soldInfo) {
-        status = soldInfo.auctionStatus; // 'Sold' | 'Re-Auctioned'
+        status = soldInfo.auctionStatus;
       } else if (currentPlayerId !== null && String(p.id) === String(currentPlayerId)) {
         status = 'Current';
       } else if (
@@ -76,231 +77,258 @@ export default function PlayerExplorer({
 
   const franchises = useMemo(() => {
     const set = new Set();
-    enrichedPlayers.forEach((p) => {
-      if (p.iplTeam) set.add(p.iplTeam);
-    });
+    enrichedPlayers.forEach((p) => { if (p.iplTeam) set.add(p.iplTeam); });
     return ['All', ...Array.from(set).sort()];
-  }, [enrichedPlayers]);
-
-  const countries = useMemo(() => {
-    const set = new Set();
-    enrichedPlayers.forEach((p) => {
-      if (p.country) set.add(p.country);
-    });
-    return ['All', 'Indian Only', 'Overseas Only', ...Array.from(set).sort()];
   }, [enrichedPlayers]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return enrichedPlayers.filter((p) => {
+    const list = enrichedPlayers.filter((p) => {
       if (q) {
-        const match =
+        const hit =
           p.name.toLowerCase().includes(q) ||
           (p.iplTeam || '').toLowerCase().includes(q) ||
           (p.country || '').toLowerCase().includes(q) ||
           (p.soldTo || '').toLowerCase().includes(q);
-        if (!match) return false;
+        if (!hit) return false;
       }
       if (franchiseFilter !== 'All' && p.iplTeam !== franchiseFilter) return false;
-      if (countryFilter === 'Indian Only' && (p.isOverseas || p.country !== 'India')) return false;
-      if (countryFilter === 'Overseas Only' && !p.isOverseas && p.country === 'India') return false;
-      if (
-        countryFilter !== 'All' &&
-        countryFilter !== 'Indian Only' &&
-        countryFilter !== 'Overseas Only' &&
-        p.country !== countryFilter
-      ) {
-        return false;
-      }
       if (roleFilter !== 'All' && p.role !== roleFilter) return false;
-      if (statusFilter === 'All Sold') {
-        if (p.auctionStatus !== 'Sold' && p.auctionStatus !== 'Re-Auctioned') return false;
-      } else if (statusFilter !== 'All' && p.auctionStatus !== statusFilter) {
-        return false;
-      }
+      const isOS = p.isOverseas || (p.country && p.country !== 'India');
+      if (nationalityFilter === 'Indian' && isOS) return false;
+      if (nationalityFilter === 'Overseas' && !isOS) return false;
+      if (statusFilter !== 'All' && p.auctionStatus !== statusFilter) return false;
       return true;
     });
-  }, [enrichedPlayers, search, franchiseFilter, countryFilter, roleFilter, statusFilter]);
 
-  const counts = useMemo(() => {
-    const c = { all: enrichedPlayers.length, sold: 0, unsold: 0, available: 0 };
-    enrichedPlayers.forEach((p) => {
-      if (p.auctionStatus === 'Sold' || p.auctionStatus === 'Re-Auctioned') c.sold++;
-      else if (p.auctionStatus === 'Unsold') c.unsold++;
-      else if (p.auctionStatus === 'Available') c.available++;
+    list.sort((a, b) => {
+      if (sortBy === 'price-desc') return (b.soldPrice || 0) - (a.soldPrice || 0) || a.name.localeCompare(b.name);
+      if (sortBy === 'price-asc') return (a.soldPrice || 0) - (b.soldPrice || 0) || a.name.localeCompare(b.name);
+      if (sortBy === 'role') return (a.role || '').localeCompare(b.role || '') || a.name.localeCompare(b.name);
+      if (sortBy === 'status') return (a.auctionStatus || '').localeCompare(b.auctionStatus || '') || a.name.localeCompare(b.name);
+      return a.name.localeCompare(b.name);
     });
-    return c;
-  }, [enrichedPlayers]);
 
-  const resetFilters = () => {
+    return list;
+  }, [enrichedPlayers, search, franchiseFilter, roleFilter, nationalityFilter, statusFilter, sortBy]);
+
+  const clearFilters = () => {
     setSearch('');
     setFranchiseFilter('All');
-    setCountryFilter('All');
+    setNationalityFilter('All');
     setRoleFilter('All');
     setStatusFilter('All');
+    setSortBy('name-asc');
   };
 
-  const statusStyle = (status) => {
-    if (status === 'Sold') return { bg: 'rgba(0,208,132,0.18)', color: '#00d084' };
-    if (status === 'Re-Auctioned') return { bg: 'rgba(168,85,247,0.2)', color: '#c084fc' };
-    if (status === 'Unsold') return { bg: 'rgba(255,77,77,0.18)', color: '#ff8a8a' };
-    if (status === 'Current') return { bg: 'rgba(212,175,55,0.25)', color: '#d4af37' };
-    return { bg: 'rgba(255,255,255,0.08)', color: '#a0aaba' };
+  const pillClass = (status) => {
+    if (status === 'Sold') return 't-pill--live';
+    if (status === 'Re-Auctioned') return 't-pill--gold';
+    if (status === 'Unsold') return 't-pill--danger';
+    if (status === 'Current') return 't-pill--gold';
+    return 't-pill--neutral';
+  };
+
+  const renderThumb = (p) => {
+    if (!isPlaceholderImage(p.image)) {
+      return <img src={p.image} alt={p.name} className="t-player-thumb" loading="lazy" />;
+    }
+    return (
+      <div className="t-player-thumb flex items-center justify-center text-[11px] font-extrabold text-secondary">
+        {getPlayerInitials(p.name)}
+      </div>
+    );
   };
 
   return (
-    <div className="player-explorer animate-fade-in">
-      {/* Filter Controls */}
-      <div className="glass p-4 mb-5">
-        <div className="flex flex-wrap justify-between items-center gap-3 mb-3">
-          <div className="text-sm font-black text-accent uppercase tracking-widest">
-            Player Search &amp; Filters ({filtered.length} / {counts.all})
-          </div>
-          <div className="flex flex-wrap gap-2 text-xs">
-            <span className="mini-tag mini-tag--green">Sold: {counts.sold}</span>
-            <span className="mini-tag mini-tag--red">Unsold: {counts.unsold}</span>
-            <span className="mini-tag mini-tag--gray">Available: {counts.available}</span>
-            <button type="button" className="btn-link-reset" onClick={resetFilters}>
-              Reset
-            </button>
-          </div>
+    <div className="t-panel-enter">
+      {/* Search, Filters & Sort Controls */}
+      <div className="t-card mb-4">
+        <div className="t-card-header">
+          <span className="t-card-title">Master Player Database ({filtered.length} of {enrichedPlayers.length})</span>
+          <button type="button" className="t-btn-sm" onClick={clearFilters}>
+            Clear Filters
+          </button>
         </div>
+        <div className="t-card-body">
+          <div className="t-search-wrap">
+            <svg className="t-search-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <circle cx="11" cy="11" r="8" />
+              <line x1="21" y1="21" x2="16.65" y2="16.65" />
+            </svg>
+            <input
+              type="text"
+              className="t-search-input-lg"
+              placeholder="Search by player name, IPL franchise, nationality, or winning team..."
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+            />
+          </div>
 
-        <div className="explorer-filter-grid">
-          <input
-            type="text"
-            className="explorer-input"
-            placeholder="Search player name, team, country..."
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-          />
-          <select className="explorer-select" value={franchiseFilter} onChange={(e) => setFranchiseFilter(e.target.value)}>
-            {franchises.map((f) => (
-              <option key={f} value={f}>{f === 'All' ? 'All IPL Franchises' : f}</option>
-            ))}
-          </select>
-          <select className="explorer-select" value={countryFilter} onChange={(e) => setCountryFilter(e.target.value)}>
-            {countries.map((c) => (
-              <option key={c} value={c}>{c === 'All' ? 'All Countries' : c}</option>
-            ))}
-          </select>
-          <select className="explorer-select" value={roleFilter} onChange={(e) => setRoleFilter(e.target.value)}>
-            <option value="All">All Roles</option>
-            <option value="Batsman">Batsman</option>
-            <option value="Wicketkeeper">Wicketkeeper</option>
-            <option value="All-rounder">All-rounder</option>
-            <option value="Bowler">Bowler</option>
-          </select>
-          <select className="explorer-select" value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
-            <option value="All">All Statuses</option>
-            <option value="Available">Available</option>
-            <option value="Current">Live / Current</option>
-            <option value="All Sold">All Sold</option>
-            <option value="Sold">Sold (Main)</option>
-            <option value="Re-Auctioned">Re-Auctioned</option>
-            <option value="Unsold">Unsold</option>
-          </select>
+          <div className="t-filter-row">
+            <select value={franchiseFilter} onChange={(e) => setFranchiseFilter(e.target.value)}>
+              {franchises.map((f) => (
+                <option key={f} value={f}>{f === 'All' ? 'All Franchises' : f}</option>
+              ))}
+            </select>
+            <select value={roleFilter} onChange={(e) => setRoleFilter(e.target.value)}>
+              <option value="All">All Playing Roles</option>
+              <option value="Batsman">Batsman</option>
+              <option value="Wicketkeeper">Wicketkeeper</option>
+              <option value="All-rounder">All-rounder</option>
+              <option value="Bowler">Bowler</option>
+            </select>
+            <select value={nationalityFilter} onChange={(e) => setNationalityFilter(e.target.value)}>
+              <option value="All">All Nationalities</option>
+              <option value="Indian">Indian</option>
+              <option value="Overseas">Overseas</option>
+            </select>
+            <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
+              <option value="All">All Statuses</option>
+              <option value="Available">Available</option>
+              <option value="Sold">Sold</option>
+              <option value="Unsold">Unsold</option>
+              <option value="Re-Auctioned">Re-Auctioned</option>
+            </select>
+            <select value={sortBy} onChange={(e) => setSortBy(e.target.value)}>
+              <option value="name-asc">Sort: Alphabetical (A-Z)</option>
+              <option value="price-desc">Sort: Highest Selling Price</option>
+              <option value="price-asc">Sort: Lowest Selling Price</option>
+              <option value="role">Sort: Player Role</option>
+              <option value="status">Sort: Auction Status</option>
+            </select>
+          </div>
         </div>
       </div>
 
-      {/* Results Table */}
-      <div className="glass p-4" style={{ overflowX: 'auto' }}>
+      {/* Desktop Data Table */}
+      <div className="t-card t-table-desktop-only">
+        <div className="t-table-wrap">
+          {filtered.length === 0 ? (
+            <div className="text-center py-10 text-secondary text-sm">
+              No players match the selected filters.
+            </div>
+          ) : (
+            <table className="t-table">
+              <thead>
+                <tr>
+                  <th>Player</th>
+                  <th>IPL Franchise</th>
+                  <th>Playing Role</th>
+                  <th>Nationality</th>
+                  <th className="text-right">Base Price</th>
+                  <th className="text-right">Selling Price</th>
+                  <th className="text-center">Status</th>
+                  <th className="text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {filtered.map((p) => {
+                  const isOS = p.isOverseas || (p.country && p.country !== 'India');
+                  return (
+                    <tr key={p.id}>
+                      <td>
+                        <div className="flex items-center gap-3">
+                          {renderThumb(p)}
+                          <div>
+                            <div className="font-bold text-primary">{p.name}</div>
+                            {p.soldTo && (
+                              <div className="text-[11px] text-secondary">{p.soldTo}</div>
+                            )}
+                          </div>
+                        </div>
+                      </td>
+                      <td className="text-secondary text-xs">{p.iplTeam || '—'}</td>
+                      <td className="text-xs">{p.role}</td>
+                      <td className="text-xs text-secondary">
+                        {p.country || 'India'} {isOS ? '(OS)' : '(IND)'}
+                      </td>
+                      <td className="text-right text-secondary text-xs">{formatINR(p.basePrice || 0.25)}</td>
+                      <td className="text-right font-bold text-accent text-xs">
+                        {p.soldPrice > 0 ? formatINR(p.soldPrice) : '—'}
+                      </td>
+                      <td className="text-center">
+                        <span className={`t-pill ${pillClass(p.auctionStatus)}`}>
+                          {p.auctionStatus}
+                        </span>
+                      </td>
+                      <td className="text-right">
+                        <div className="flex gap-2 justify-end">
+                          {p.bidHistory.length > 0 && (
+                            <button type="button" className="t-btn-sm" onClick={() => setHistoryPlayer(p)}>
+                              Bids ({p.bidHistory.length})
+                            </button>
+                          )}
+                          {onNominateUnsold && p.auctionStatus === 'Unsold' && (
+                            <button
+                              type="button"
+                              className="t-btn-sm t-btn-sm--gold"
+                              disabled={!canNominate}
+                              onClick={() => onNominateUnsold(p)}
+                            >
+                              Nominate
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          )}
+        </div>
+      </div>
+
+      {/* Responsive Mobile Player Cards */}
+      <div className="t-mobile-cards">
         {filtered.length === 0 ? (
-          <div className="text-center py-10 text-secondary italic">
-            No players match your current filters.
+          <div className="t-card p-6 text-center text-secondary text-sm">
+            No players match the selected filters.
           </div>
         ) : (
-          <table className="explorer-table">
-            <thead>
-              <tr>
-                <th>Player</th>
-                <th>Role</th>
-                <th>IPL Franchise</th>
-                <th>Country</th>
-                <th className="text-right">Base</th>
-                <th className="text-center">Status</th>
-                <th>Winning Team / Price</th>
-                <th className="text-right">Actions</th>
-              </tr>
-            </thead>
-            <tbody>
-              {filtered.map((p) => {
-                const st = statusStyle(p.auctionStatus);
-                return (
-                  <tr key={p.id}>
-                    <td>
-                      <div className="flex items-center gap-2.5">
-                        <img
-                          src={p.image}
-                          alt={p.name}
-                          className="explorer-avatar"
-                          loading="lazy"
-                        />
-                        <div>
-                          <div className="font-bold text-white text-sm">{p.name}</div>
-                          {p.rating ? (
-                            <div className="text-[10px] text-secondary">Rating: {p.rating}</div>
-                          ) : null}
-                        </div>
-                      </div>
-                    </td>
-                    <td className="text-xs text-secondary">{p.role}</td>
-                    <td className="text-xs text-white font-semibold">{p.iplTeam || '-'}</td>
-                    <td className="text-xs text-secondary">
-                      {p.country || 'India'}
-                      {(p.isOverseas || (p.country && p.country !== 'India')) && (
-                        <span className="mini-tag mini-tag--blue ml-1">OS</span>
-                      )}
-                    </td>
-                    <td className="text-right text-xs text-accent font-semibold">
-                      {formatINR(p.basePrice || 0.25)}
-                    </td>
-                    <td className="text-center">
-                      <span
-                        className="status-pill"
-                        style={{ background: st.bg, color: st.color }}
+          filtered.map((p) => {
+            const isOS = p.isOverseas || (p.country && p.country !== 'India');
+            return (
+              <div key={p.id} className="t-mobile-player-card">
+                <div className="flex items-center gap-3 mb-2">
+                  {renderThumb(p)}
+                  <div className="min-w-0 flex-1">
+                    <div className="font-bold text-sm text-primary truncate">{p.name}</div>
+                    <div className="text-xs text-secondary truncate">
+                      {p.role} · {p.iplTeam || '—'} · {p.country || 'India'} {isOS ? '(OS)' : ''}
+                    </div>
+                  </div>
+                  <span className={`t-pill ${pillClass(p.auctionStatus)}`}>{p.auctionStatus}</span>
+                </div>
+                <div className="flex justify-between items-center text-xs pt-2 border-t border-white/10">
+                  <span className="text-secondary">Base {formatINR(p.basePrice || 0.25)}</span>
+                  <strong className="text-accent">
+                    {p.soldPrice > 0 ? `${formatINR(p.soldPrice)} (${p.soldTo})` : 'Unsold / Available'}
+                  </strong>
+                </div>
+                {(p.bidHistory.length > 0 || (onNominateUnsold && p.auctionStatus === 'Unsold')) && (
+                  <div className="flex gap-2 mt-2">
+                    {p.bidHistory.length > 0 && (
+                      <button type="button" className="t-btn-sm flex-1" onClick={() => setHistoryPlayer(p)}>
+                        Bid History ({p.bidHistory.length})
+                      </button>
+                    )}
+                    {onNominateUnsold && p.auctionStatus === 'Unsold' && (
+                      <button
+                        type="button"
+                        className="t-btn-sm t-btn-sm--gold flex-1"
+                        disabled={!canNominate}
+                        onClick={() => onNominateUnsold(p)}
                       >
-                        {p.auctionStatus}
-                      </span>
-                    </td>
-                    <td className="text-xs">
-                      {p.soldTo ? (
-                        <div>
-                          <span className="font-bold text-white">{p.soldTo}</span>{' '}
-                          <span className="text-accent font-black">({formatINR(p.soldPrice)})</span>
-                        </div>
-                      ) : (
-                        <span className="text-secondary">—</span>
-                      )}
-                    </td>
-                    <td className="text-right">
-                      <div className="flex gap-2 justify-end">
-                        {p.bidHistory.length > 0 && (
-                          <button
-                            type="button"
-                            className="btn-xs-outline"
-                            onClick={() => setHistoryPlayer(p)}
-                          >
-                            Bids ({p.bidHistory.length})
-                          </button>
-                        )}
-                        {onNominateUnsold && p.auctionStatus === 'Unsold' && (
-                          <button
-                            type="button"
-                            className="btn-xs-primary"
-                            disabled={!canNominate}
-                            onClick={() => onNominateUnsold(p)}
-                          >
-                            Nominate
-                          </button>
-                        )}
-                      </div>
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
+                        Nominate
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })
         )}
       </div>
 
@@ -308,32 +336,27 @@ export default function PlayerExplorer({
       {historyPlayer && (
         <div className="modal-overlay" onClick={() => setHistoryPlayer(null)}>
           <div className="modal-card max-w-md w-full" onClick={(e) => e.stopPropagation()}>
-            <div className="flex justify-between items-center mb-4">
-              <div className="text-left">
-                <div className="text-xs text-accent font-bold uppercase tracking-widest">Complete Bid History</div>
-                <div className="text-xl font-black text-white">{historyPlayer.name}</div>
+            <div className="flex justify-between items-start mb-4 text-left">
+              <div>
+                <div className="t-player-kicker">Complete Bid History</div>
+                <div className="text-xl font-extrabold text-primary">{historyPlayer.name}</div>
                 <div className="text-xs text-secondary">
                   {historyPlayer.role} · {historyPlayer.iplTeam} · {historyPlayer.country}
                 </div>
               </div>
-              <button
-                type="button"
-                className="squad-modal-close"
-                onClick={() => setHistoryPlayer(null)}
-              >
-                ✕
+              <button type="button" className="t-btn-sm" onClick={() => setHistoryPlayer(null)}>
+                Close
               </button>
             </div>
             <div className="max-h-72 overflow-y-auto text-left">
               {historyPlayer.bidHistory.map((b, i) => (
-                <div key={i} className="flex justify-between items-center py-2 px-2 border-b border-white/10 text-xs">
+                <div key={i} className="flex justify-between items-center py-2.5 border-b border-white/10 text-xs">
                   <div>
-                    <strong className="text-white">{b.teamName}</strong>
-                    {b.ownerName && <span className="text-secondary"> ({b.ownerName})</span>}
-                    {b.round === 'unsold' && <span className="mini-tag mini-tag--purple ml-1">RE</span>}
+                    <strong className="text-primary">{b.teamName}</strong>
+                    {b.ownerName && <span className="text-secondary"> — {b.ownerName}</span>}
                   </div>
                   <div className="text-right">
-                    <span className="text-accent font-black">{formatINR(b.amount)}</span>
+                    <div className="text-accent font-bold">{formatINR(b.amount)}</div>
                     <div className="text-[10px] text-secondary">{b.time}</div>
                   </div>
                 </div>

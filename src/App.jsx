@@ -287,7 +287,7 @@ class LoginPage extends Component {
           {/* Signup Success */}
           {signupSuccess && (
             <div className="signup-success">
-              ✅ Account created successfully! Please login with your credentials.
+              Account created successfully. Please sign in with your credentials.
             </div>
           )}
           {/* Auth Tabs */}
@@ -393,9 +393,11 @@ class App extends Component {
       gameMode: null, // 'computer', 'multiplayer', 'quick'
       history: ['landing'],
       historyIndex: 0,
+      isConnected: true,
     };
     this.roomListener = null;
     this.authListener = null;
+    this.connListener = null;
 
     // Session persistence key
     this.SESSION_KEY = 'apl_session';
@@ -418,6 +420,12 @@ class App extends Component {
       }
     } catch {
       // ignore URL parsing failure
+    }
+
+    if (db) {
+      this.connListener = onValue(ref(db, '.info/connected'), (snap) => {
+        this.setState({ isConnected: snap.val() === true });
+      });
     }
 
     if (auth) {
@@ -493,6 +501,7 @@ class App extends Component {
   componentWillUnmount() {
     if (this.roomListener) this.roomListener();
     if (this.authListener) this.authListener();
+    if (this.connListener) this.connListener();
   }
 
   listenToRoom = (code) => {
@@ -806,92 +815,111 @@ class App extends Component {
     if (this.state.authLoading) {
       return (
         <div className="App flex flex-col min-h-screen justify-center items-center relative z-0 bg-dark">
-          <video autoPlay loop muted playsInline style={{ position: 'fixed', top: 0, left: 0, width: '100%', height: '100%', objectFit: 'cover', zIndex: 0, opacity: 0.5, pointerEvents: 'none' }}>
-            <source src="/bg-video.mp4" type="video/mp4" />
-          </video>
-          <div className="text-2xl text-accent animate-pulse font-black tracking-widest relative z-10">CONNECTING TO LOBBY...</div>
+          <div className="text-sm text-accent font-bold tracking-widest uppercase">Initializing APL Auction Terminal...</div>
         </div>
       );
     }
 
     return (
       <div className="App flex flex-col min-h-screen relative z-0 bg-dark">
-        {!this.state.user ? (
-          <video autoPlay loop muted playsInline style={{ position: 'fixed', top: 0, left: 0, width: '100%', height: '100%', objectFit: 'cover', zIndex: 0, opacity: 0.5, pointerEvents: 'none' }}>
+        {!this.state.user && (
+          <video autoPlay loop muted playsInline style={{ position: 'fixed', top: 0, left: 0, width: '100%', height: '100%', objectFit: 'cover', zIndex: 0, opacity: 0.22, pointerEvents: 'none' }}>
             <source src="/bg-video.mp4" type="video/mp4" />
           </video>
-        ) : (
-          <div style={{ position: 'fixed', top: 0, left: 0, width: '100%', height: '100%', zIndex: 0, opacity: 0.2, pointerEvents: 'none', backgroundImage: 'url(/ipl.png)', backgroundSize: 'cover', backgroundPosition: 'center', backgroundRepeat: 'no-repeat' }}></div>
         )}
-        <nav className="navbar relative z-10 glass-nav">
-          <div className="flex items-center gap-6">
-            <div className="flex items-center gap-3 cursor-pointer" onClick={this.goHome}>
-              <div className="logo-box">APL</div>
-              <div className="font-black text-2xl text-accent tracking-wide hidden md:block">AUCTION</div>
+        <header className="t-navbar">
+          <div className="t-nav-left">
+            <div className="t-brand" onClick={this.goHome} role="button" tabIndex={0} onKeyDown={(e) => e.key === 'Enter' && this.goHome()}>
+              <div className="t-brand-mark">APL</div>
+              <div>
+                <div className="t-brand-title">AUCTION</div>
+                <div className="t-brand-sub">TERMINAL 2026</div>
+              </div>
             </div>
-            <div className="flex gap-2">
-              <button 
-                onClick={this.goBack} 
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={this.goBack}
                 disabled={this.state.historyIndex === 0}
-                className="btn btn-outline px-3 py-2 disabled:opacity-30 border-0"
-                title="Go Back"
+                className="t-nav-icon-btn"
+                title="Back"
+                aria-label="Back"
               >
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><path d="m15 18-6-6 6-6"/></svg>
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="m15 18-6-6 6-6"/></svg>
               </button>
-              <button 
-                onClick={this.goForward} 
+              <button
+                type="button"
+                onClick={this.goForward}
                 disabled={this.state.historyIndex >= this.state.history.length - 1}
-                className="btn btn-outline px-3 py-2 disabled:opacity-30 border-0"
-                title="Go Forward"
+                className="t-nav-icon-btn"
+                title="Forward"
+                aria-label="Forward"
               >
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><path d="m9 18 6-6-6-6"/></svg>
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="m9 18 6-6-6-6"/></svg>
               </button>
-              <button 
-                onClick={this.goHome} 
-                className="btn btn-outline px-3 py-2 border-0"
+              <button
+                type="button"
+                onClick={this.goHome}
+                className="t-nav-icon-btn"
                 title="Home"
+                aria-label="Home"
               >
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><path d="m3 9 9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg>
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="m3 9 9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg>
               </button>
             </div>
           </div>
+
           {this.state.user && (
-            <div className="flex items-center gap-6">
+            <div className="t-nav-center">
+              {this.state.roomCode && (
+                <div className="t-nav-room-chip">
+                  <span>Room</span>
+                  <strong>{this.state.roomCode}</strong>
+                </div>
+              )}
+              <div className="t-nav-room-chip">
+                <span className={`t-status-dot ${this.state.isConnected ? 't-status-dot--live' : 't-status-dot--danger'}`} />
+                <span>{this.state.isConnected ? 'Connected' : 'Reconnecting'}</span>
+              </div>
+            </div>
+          )}
+
+          {this.state.user && (
+            <div className="t-nav-right">
               {this.state.email === 'admin@aplauction.com' && (
                 <button
-                  className="btn btn-primary px-4 py-2 text-xs font-bold"
+                  type="button"
+                  className={`t-nav-link ${this.state.view === 'admin' ? 't-nav-link--active' : ''}`}
                   onClick={() => this.setView('admin')}
                 >
-                  DASHBOARD
+                  Admin
                 </button>
               )}
               <button
-                className="btn btn-outline px-4 py-2 text-xs font-bold"
+                type="button"
+                className={`t-nav-link ${this.state.view === 'profile' ? 't-nav-link--active' : ''}`}
                 onClick={() => this.setView('profile')}
               >
-                PROFILE
+                Profile
               </button>
-              <div className="text-secondary text-sm hidden md:block">
-                Manager: <span className="text-accent font-bold">{this.state.user}</span>
+              <div className="t-nav-user">
+                <strong>{this.state.user}</strong>
               </div>
               <button
-                className="btn btn-danger px-4 py-2 text-xs font-bold"
+                type="button"
+                className="t-nav-signout"
                 onClick={this.handleLogout}
               >
                 Sign Out
               </button>
             </div>
           )}
-        </nav>
-        <div className="p-8 flex-1 flex flex-col relative z-10">
+        </header>
+        <main className="t-workspace-shell relative z-10">
           {this.renderView()}
-        </div>
-        <footer className="w-full py-8 mt-auto text-center border-t border-white border-opacity-5 relative z-20">
-          <div className="text-[10px] tracking-[0.4em] text-secondary uppercase font-black opacity-30 hover:opacity-100 transition-all duration-700 flex items-center justify-center gap-4 group cursor-default">
-            <span className="w-12 h-[1px] bg-gradient-to-r from-transparent to-white/20 group-hover:to-accent/50 transition-all duration-700"></span>
-            MADE BY <span className="group-hover:text-accent transition-colors duration-700">KUNAPAREDDY SRI SAI PURNANAND</span>
-            <span className="w-12 h-[1px] bg-gradient-to-l from-transparent to-white/20 group-hover:to-accent/50 transition-all duration-700"></span>
-          </div>
+        </main>
+        <footer className="t-footer relative z-20">
+          APL Auction Management Platform · Designed &amp; Developed by Kunapareddy Sri Sai Purnanand
         </footer>
       </div>
     );

@@ -2,18 +2,15 @@ import React, { Component } from 'react';
 import { ref, onValue, update, runTransaction, set, onDisconnect, push } from 'firebase/database';
 import { db } from '../firebase';
 import playersData from '../data/playersData';
-import {
-  MAX_SQUAD_SIZE,
-  STARTING_PURSE_CR,
-  deduplicatePlayers,
-  round2,
-} from '../utils/fantasyScoring';
+import { deduplicatePlayers, round2 } from '../utils/fantasyScoring';
 import {
   ROUND_TIMER_SEC,
   QUICK_BID_INCREMENTS,
   formatINR,
   generateBidNonce,
   getPresenceSessionId,
+  getRoomConfig,
+  getIncompleteTeams,
   isAuthorizedTeamBidder,
   makeActivityEntry,
   toArray,
@@ -54,6 +51,7 @@ class UnsoldAuction extends Component {
       statusMessage: null,
       isProcessingResult: false,
       showConfirmFinal: false,
+      acknowledgeIncomplete: false,
     };
     this.timerInterval = null;
     this.roomListener = null;
@@ -180,10 +178,13 @@ class UnsoldAuction extends Component {
     });
   };
 
+  getConfig = () => getRoomConfig(this.state.roomData);
+
   isTeamEligible = (team, minPrice = 0.25) => {
+    const cfg = this.getConfig();
     const squadSize = toArray(team.players).length;
     const purse = Number(team.purse) || 0;
-    return squadSize < MAX_SQUAD_SIZE && purse >= minPrice;
+    return squadSize < cfg.maxSquadSize && purse >= minPrice;
   };
 
   startLocalTimer = () => {
@@ -362,8 +363,9 @@ class UnsoldAuction extends Component {
           rejectedReason = 'Unauthorized bidder for this team.';
           return;
         }
-        if (toArray(curTeam.players).length >= MAX_SQUAD_SIZE) {
-          rejectedReason = 'Maximum squad size reached.';
+        const curCfg = getRoomConfig(current);
+        if (toArray(curTeam.players).length >= curCfg.maxSquadSize) {
+          rejectedReason = `Maximum squad size (${curCfg.maxSquadSize}) reached.`;
           return;
         }
         const serverNextBid = curUa.highestBidderId
@@ -519,11 +521,12 @@ class UnsoldAuction extends Component {
         const winnerId = forceUnsold ? null : curUa.highestBidderId;
         const winningPrice = round2(curUa.currentBid || player.basePrice || 0.25);
 
+        const curCfg = getRoomConfig(current);
         if (winnerId && !alreadySold) {
           current.teams = teams.map((t) => {
             if (String(t.id) === String(winnerId)) {
               const existing = toArray(t.players);
-              if (existing.length >= MAX_SQUAD_SIZE || Number(t.purse) < winningPrice) return t;
+              if (existing.length >= curCfg.maxSquadSize || Number(t.purse) < winningPrice) return t;
               messageText = `${player.name} RE-AUCTIONED to ${t.name} for ${formatINR(winningPrice)}!`;
               messageType = 'success';
               return {
@@ -584,11 +587,12 @@ class UnsoldAuction extends Component {
       let updatedTeams = [...this.getTeams()];
       const skippedIds = [...ua.skippedIds];
 
+      const localCfg = this.getConfig();
       if (winnerId) {
         updatedTeams = updatedTeams.map((t) => {
           if (String(t.id) === String(winnerId)) {
             const existing = toArray(t.players);
-            if (existing.length < MAX_SQUAD_SIZE && Number(t.purse) >= winningPrice) {
+            if (existing.length < localCfg.maxSquadSize && Number(t.purse) >= winningPrice) {
               this.showToast(`${player.name} RE-AUCTIONED to ${t.name} for ${formatINR(winningPrice)}!`, 'success');
               return {
                 ...t,
@@ -636,17 +640,28 @@ class UnsoldAuction extends Component {
   };
 
   handleConfirmFinalSquads = async () => {
-    this.setState({ showConfirmFinal: false });
     const teams = this.getTeams();
+    const cfg = this.getConfig();
+    const incomplete = getIncompleteTeams(teams, cfg.minSquadSize);
+    if (incomplete.length > 0 && !this.state.acknowledgeIncomplete) {
+      return;
+    }
+    this.setState({ showConfirmFinal: false, acknowledgeIncomplete: false });
     if (this.roomRef) {
       await update(this.roomRef, {
         status: 'finished',
+        closedWithIncompleteSquads: incomplete.length > 0,
         squadsConfirmedAt: new Date().toISOString(),
         'unsoldAuction/status': 'ended',
         'unsoldAuction/endedAt': new Date().toISOString(),
         teams,
       });
-      await this.logActivity('system', 'Final squads confirmed! Calculating Fantasy Scores & Leaderboard.');
+      await this.logActivity(
+        'system',
+        incomplete.length > 0
+          ? `Final squads confirmed by Admin with warning (${incomplete.length} team(s) below minimum ${cfg.minSquadSize} players).`
+          : 'Final squads confirmed. Calculating Fantasy Scores and Leaderboard.'
+      );
     } else if (this.props.setTeams) {
       this.props.setTeams(teams);
     }
@@ -697,6 +712,8 @@ class UnsoldAuction extends Component {
       return true;
     });
 
+    const cfg = this.getConfig();
+    const incompleteTeams = getIncompleteTeams(teams, cfg.minSquadSize);
     const eligibleTeams = teams.filter((t) => this.isTeamEligible(t, 0.25));
     const isMyTeamLeading = myTeam && String(ua.highestBidderId) === String(myTeam.id);
     const isHostOrSolo = this.props.isHost || !this.props.roomCode;
@@ -707,7 +724,7 @@ class UnsoldAuction extends Component {
       <div className="container animate-fade-in" style={{ maxWidth: '1320px', paddingBottom: '4rem' }}>
         {!isConnected && (
           <div className="connection-banner connection-banner--offline">
-            ⟳ Connection lost — reconnecting and restoring unsold auction state...
+            Connection interrupted. Reconnecting and restoring unsold auction state.
           </div>
         )}
 
@@ -730,8 +747,12 @@ class UnsoldAuction extends Component {
               <span className="text-xs font-bold tracking-widest uppercase text-accent">
                 FINAL AUCTION ROUND · 15s TIMER
               </span>
-              <span className={`conn-pill ${isConnected ? 'online' : 'offline'}`}>
-                {isConnected ? '● SYNCED' : '○ OFFLINE'}
+              <span className="t-pill t-pill--gold">
+                ₹{cfg.initialPurse} Cr · {cfg.minSquadSize}–{cfg.maxSquadSize} Squad
+              </span>
+              <span className={`t-pill ${isConnected ? 't-pill--live' : 't-pill--danger'}`}>
+                <span className={`t-status-dot ${isConnected ? 't-status-dot--live' : 't-status-dot--danger'}`} />
+                {isConnected ? 'SYNCED' : 'OFFLINE'}
               </span>
             </div>
             <h1 className="gradient-text text-3xl md:text-4xl font-black tracking-tight">
@@ -739,6 +760,7 @@ class UnsoldAuction extends Component {
             </h1>
             <p className="text-secondary text-sm mt-1">
               {unsoldPlayers.length} unsold player{unsoldPlayers.length !== 1 ? 's' : ''} remaining · {eligibleTeams.length} of {teams.length} team{teams.length !== 1 ? 's' : ''} eligible
+              {incompleteTeams.length > 0 && ` · ${incompleteTeams.length} below min ${cfg.minSquadSize}`}
             </p>
           </div>
           <div className="flex flex-wrap gap-2 justify-center">
@@ -746,7 +768,14 @@ class UnsoldAuction extends Component {
               <button
                 type="button"
                 className="btn btn-outline text-xs py-2 px-4"
-                onClick={() => exportTeamExcel(teams, myTeam.id, { roomCode: this.props.roomCode, startingPurse: STARTING_PURSE_CR })}
+                onClick={() =>
+                  exportTeamExcel(teams, myTeam.id, {
+                    roomCode: this.props.roomCode,
+                    startingPurse: cfg.initialPurse,
+                    maxSquadSize: cfg.maxSquadSize,
+                    minSquadSize: cfg.minSquadSize,
+                  })
+                }
               >
                 My Excel
               </button>
@@ -758,7 +787,9 @@ class UnsoldAuction extends Component {
                   className="btn btn-outline text-xs py-2 px-4"
                   onClick={() =>
                     exportAllTeamsExcel(teams, this.props.roomCode || 'SOLO', {
-                      startingPurse: STARTING_PURSE_CR,
+                      startingPurse: cfg.initialPurse,
+                      maxSquadSize: cfg.maxSquadSize,
+                      minSquadSize: cfg.minSquadSize,
                       playersPool: masterPool,
                       unsoldPlayers,
                     })
@@ -769,9 +800,9 @@ class UnsoldAuction extends Component {
                 <button
                   type="button"
                   className="btn btn-primary text-xs py-2 px-5 font-black"
-                  onClick={() => this.setState({ showConfirmFinal: true })}
+                  onClick={() => this.setState({ showConfirmFinal: true, acknowledgeIncomplete: false })}
                 >
-                  Confirm Final Squads → Leaderboard
+                  Confirm Final Squads
                 </button>
               </>
             )}
@@ -779,66 +810,101 @@ class UnsoldAuction extends Component {
         </div>
 
         {/* Workspace Tabs */}
-        <div className="workspace-tabs mb-5">
+        <div className="t-tabs mb-5">
           <button
             type="button"
-            className={`workspace-tab ${activeTab === 'reauction' ? 'active' : ''}`}
+            className={`t-tab ${activeTab === 'reauction' ? 't-tab--active' : ''}`}
             onClick={() => this.setState({ activeTab: 'reauction' })}
           >
-            🔄 Unsold Re-Auction ({unsoldPlayers.length})
+            Unsold Re-Auction
+            <span className="t-tab-count">{unsoldPlayers.length}</span>
           </button>
           <button
             type="button"
-            className={`workspace-tab ${activeTab === 'squads' ? 'active' : ''}`}
+            className={`t-tab ${activeTab === 'squads' ? 't-tab--active' : ''}`}
             onClick={() => this.setState({ activeTab: 'squads' })}
           >
-            🛡️ Team Dashboards
+            Team Dashboards
           </button>
           <button
             type="button"
-            className={`workspace-tab ${activeTab === 'stats' ? 'active' : ''}`}
+            className={`t-tab ${activeTab === 'stats' ? 't-tab--active' : ''}`}
             onClick={() => this.setState({ activeTab: 'stats' })}
           >
-            📊 Auction Stats
+            Auction Stats
           </button>
           <button
             type="button"
-            className={`workspace-tab ${activeTab === 'players' ? 'active' : ''}`}
+            className={`t-tab ${activeTab === 'players' ? 't-tab--active' : ''}`}
             onClick={() => this.setState({ activeTab: 'players' })}
           >
-            🔍 Search All Players
+            Search Players
           </button>
         </div>
 
-        {/* Confirm Final Squads Modal */}
+        {/* Confirm Final Squads Modal with Min-15 Validation */}
         {showConfirmFinal && (
           <div className="modal-overlay" onClick={() => this.setState({ showConfirmFinal: false })}>
-            <div className="modal-card max-w-lg w-full" onClick={(e) => e.stopPropagation()}>
-              <div className="text-xs font-bold uppercase tracking-widest text-accent mb-1">Step 5 — Final Squad Confirmation</div>
-              <h3 className="text-2xl font-black text-white mb-3">Confirm All Final Squads?</h3>
+            <div className="modal-card max-w-lg w-full text-left" onClick={(e) => e.stopPropagation()}>
+              <div className="t-player-kicker">Final Squad Validation</div>
+              <h3 className="text-2xl font-extrabold text-primary mb-2">Confirm All Final Squads</h3>
               <p className="text-xs text-secondary mb-4">
-                Review each team's squad count and remaining purse before locking the auction and calculating Fantasy Scores &amp; Leaderboard.
+                Configured rules: ₹{cfg.initialPurse} Cr purse · Minimum compulsory {cfg.minSquadSize} players · Maximum {cfg.maxSquadSize} players.
               </p>
-              <div className="max-h-56 overflow-y-auto mb-5 text-left">
-                {teams.map((t) => (
-                  <div key={t.id} className="flex justify-between items-center py-2 border-b border-white/10 text-xs">
-                    <div>
-                      <strong className="text-white">{t.name}</strong>{' '}
-                      <span className="text-secondary">({t.ownerName || t.name})</span>
-                    </div>
-                    <div className="text-right">
-                      <span className="text-white font-bold">{toArray(t.players).length} players</span> ·{' '}
-                      <span className="text-accent font-bold">{formatINR(t.purse)} left</span>
-                    </div>
+
+              {incompleteTeams.length > 0 && (
+                <div className="alert-error mb-4 text-xs">
+                  <div className="font-bold mb-1">
+                    WARNING: {incompleteTeams.length} team{incompleteTeams.length > 1 ? 's have' : ' has'} fewer than {cfg.minSquadSize} players.
                   </div>
-                ))}
+                  {incompleteTeams.map((inc) => (
+                    <div key={inc.teamId}>
+                      {inc.teamName} ({inc.ownerName}): {inc.squadCount}/{cfg.minSquadSize} — requires {inc.needed} more player{inc.needed > 1 ? 's' : ''}.
+                    </div>
+                  ))}
+                  <label className="flex items-start gap-2 mt-3 cursor-pointer text-primary">
+                    <input
+                      type="checkbox"
+                      checked={this.state.acknowledgeIncomplete}
+                      onChange={(e) => this.setState({ acknowledgeIncomplete: e.target.checked })}
+                      style={{ marginTop: '2px' }}
+                    />
+                    <span>Close the auction explicitly despite incomplete minimum squad{incompleteTeams.length > 1 ? 's' : ''}.</span>
+                  </label>
+                </div>
+              )}
+
+              <div className="max-h-56 overflow-y-auto mb-5">
+                {teams.map((t) => {
+                  const count = toArray(t.players).length;
+                  const need = Math.max(0, cfg.minSquadSize - count);
+                  return (
+                    <div key={t.id} className="flex justify-between items-center py-2 border-b border-white/10 text-xs">
+                      <div>
+                        <strong className="text-primary">{t.name}</strong>{' '}
+                        <span className="text-secondary">({t.ownerName || t.name})</span>
+                      </div>
+                      <div className="text-right">
+                        <span className={`font-bold ${need > 0 ? 'text-danger' : 'text-success'}`}>
+                          {count}/{cfg.maxSquadSize} {need > 0 ? `(need ${need} for min ${cfg.minSquadSize})` : '(Valid)'}
+                        </span>{' '}
+                        · <span className="text-accent font-bold">{formatINR(t.purse)} left</span>
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
-              <div className="flex gap-3 justify-center">
-                <button type="button" className="btn btn-primary px-6 py-2 text-xs font-black" onClick={this.handleConfirmFinalSquads}>
-                  Confirm &amp; Calculate Fantasy Scores
+              <div className="flex gap-3 justify-end">
+                <button type="button" className="btn btn-outline" onClick={() => this.setState({ showConfirmFinal: false })}>
+                  Back to Re-Auction
                 </button>
-                <button type="button" className="btn btn-outline px-6 py-2 text-xs" onClick={() => this.setState({ showConfirmFinal: false })}>
-                  Back
+                <button
+                  type="button"
+                  className={incompleteTeams.length > 0 ? 'btn btn-danger' : 'btn btn-primary'}
+                  disabled={incompleteTeams.length > 0 && !this.state.acknowledgeIncomplete}
+                  onClick={this.handleConfirmFinalSquads}
+                >
+                  {incompleteTeams.length > 0 ? 'Close Auction with Warning' : 'Confirm & Calculate Fantasy Scores'}
                 </button>
               </div>
             </div>
@@ -850,7 +916,9 @@ class UnsoldAuction extends Component {
             teams={teams}
             myTeamId={this.props.myTeamId}
             roomCode={this.props.roomCode}
-            startingPurse={STARTING_PURSE_CR}
+            startingPurse={cfg.initialPurse}
+            maxSquadSize={cfg.maxSquadSize}
+            minSquadSize={cfg.minSquadSize}
             onlinePresence={onlinePresence}
           />
         )}
@@ -860,7 +928,9 @@ class UnsoldAuction extends Component {
             teams={teams}
             playersPool={masterPool}
             unsoldPlayers={unsoldPlayers}
-            startingPurse={STARTING_PURSE_CR}
+            startingPurse={cfg.initialPurse}
+            maxSquadSize={cfg.maxSquadSize}
+            minSquadSize={cfg.minSquadSize}
           />
         )}
 
@@ -887,7 +957,8 @@ class UnsoldAuction extends Component {
                 {teams.map((team) => {
                   const squadSize = toArray(team.players).length;
                   const purse = round2(team.purse);
-                  const slotsLeft = Math.max(0, MAX_SQUAD_SIZE - squadSize);
+                  const slotsLeft = Math.max(0, cfg.maxSquadSize - squadSize);
+                  const minNeeded = Math.max(0, cfg.minSquadSize - squadSize);
                   const eligible = this.isTeamEligible(team, 0.25);
                   const isMine = String(team.id) === String(this.props.myTeamId);
 
@@ -896,24 +967,27 @@ class UnsoldAuction extends Component {
                       key={team.id}
                       className="glass p-3.5"
                       style={{
-                        borderLeft: `4px solid ${eligible ? '#00d084' : '#ff4d4d'}`,
-                        borderColor: isMine ? '#d4af37' : undefined,
+                        borderLeft: `4px solid ${eligible ? '#20B982' : '#E05252'}`,
+                        borderColor: isMine ? '#D4AF55' : undefined,
                       }}
                     >
                       <div className="flex justify-between items-start gap-2">
                         <div>
-                          <div className="font-black text-sm text-white">
-                            {team.name} {isMine && <span className="mini-tag mini-tag--gold">YOU</span>}
+                          <div className="font-black text-sm text-primary">
+                            {team.name} {isMine && <span className="t-pill t-pill--gold">YOU</span>}
                           </div>
                           <div className="text-[11px] text-secondary">Owner: {team.ownerName || team.name}</div>
                         </div>
-                        <span className={`mini-tag ${eligible ? 'mini-tag--green' : 'mini-tag--red'}`}>
-                          {eligible ? 'ELIGIBLE' : squadSize >= MAX_SQUAD_SIZE ? 'FULL' : 'LOW PURSE'}
+                        <span className={`t-pill ${eligible ? 't-pill--live' : 't-pill--danger'}`}>
+                          {eligible ? 'ELIGIBLE' : squadSize >= cfg.maxSquadSize ? 'FULL' : 'LOW PURSE'}
                         </span>
                       </div>
                       <div className="flex justify-between text-xs mt-2 pt-2 border-t border-white/10">
-                        <span className="text-secondary">Squad: <strong className="text-white">{squadSize}/{MAX_SQUAD_SIZE}</strong> ({slotsLeft} open)</span>
+                        <span className="text-secondary">Squad: <strong className="text-primary">{squadSize}/{cfg.maxSquadSize}</strong> ({slotsLeft} open)</span>
                         <strong className="text-accent">{formatINR(purse)}</strong>
+                      </div>
+                      <div className={`text-[11px] mt-1 font-semibold ${minNeeded > 0 ? 'text-danger' : 'text-success'}`}>
+                        {minNeeded > 0 ? `Needs ${minNeeded} more for min ${cfg.minSquadSize}` : `Minimum ${cfg.minSquadSize} met`}
                       </div>
                     </div>
                   );
@@ -986,7 +1060,7 @@ class UnsoldAuction extends Component {
                     </div>
                     {isMyTeamLeading && (
                       <div className="text-center text-xs text-success font-bold mt-2">
-                        ✓ You hold the highest bid ({myTeam.name})
+                        Leading bid: {myTeam.name}
                       </div>
                     )}
                   </div>
@@ -995,21 +1069,20 @@ class UnsoldAuction extends Component {
                 {isHostOrSolo && (
                   <div className="flex flex-wrap gap-2 justify-center mt-4 pt-3 border-t border-white/10">
                     {ua.status === 'active' ? (
-                      <button type="button" className="btn-xs-outline" onClick={this.handlePause}>⏸ Pause</button>
+                      <button type="button" className="t-btn-sm" onClick={this.handlePause}>Pause</button>
                     ) : (
-                      <button type="button" className="btn-xs-primary" onClick={this.handleResume}>▶ Resume</button>
+                      <button type="button" className="t-btn-sm t-btn-sm--gold" onClick={this.handleResume}>Resume</button>
                     )}
                     <button
                       type="button"
-                      className="btn-xs-primary"
-                      style={{ background: '#00d084', color: '#050508' }}
+                      className="t-btn-sm t-btn-sm--success"
                       onClick={() => this.finalizeCurrentPlayer(false)}
                       disabled={!ua.highestBidderId}
                     >
-                      ✓ Sell Now
+                      Sell Now
                     </button>
-                    <button type="button" className="btn-xs-danger" onClick={() => this.finalizeCurrentPlayer(true)}>
-                      ✕ Keep Unsold
+                    <button type="button" className="t-btn-sm t-btn-sm--danger" onClick={() => this.finalizeCurrentPlayer(true)}>
+                      Keep Unsold
                     </button>
                   </div>
                 )}
@@ -1128,10 +1201,10 @@ class UnsoldAuction extends Component {
             <div className="chat-toggle-bar !mt-0">
               <button
                 type="button"
-                className="chat-toggle-btn w-full shadow-lg border border-accent border-opacity-30"
+                className="chat-toggle-btn w-full"
                 onClick={() => this.setState((s) => ({ chatOpen: !s.chatOpen }))}
               >
-                {chatOpen ? '▼ Hide Chat & Activity' : `▲ Chat · Activity · Online (${onlinePresence.length})`}
+                {chatOpen ? 'Close Communications' : `Communications (${onlinePresence.length})`}
               </button>
             </div>
           </div>
