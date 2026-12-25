@@ -11,6 +11,7 @@ import {
   getPresenceSessionId,
   getRoomConfig,
   getIncompleteTeams,
+  isRoomCreator,
   isAuthorizedTeamBidder,
   makeActivityEntry,
   toArray,
@@ -188,21 +189,35 @@ class UnsoldAuction extends Component {
   };
 
   startLocalTimer = () => {
+    this.lastFinalizeRetryAt = 0;
+    this.finalizeInFlight = false;
     this.timerInterval = setInterval(() => {
       const ua = this.getUnsoldState();
       if (ua.status === 'active' && ua.endTime) {
-        const now = Date.now() + this.state.serverTimeOffset;
+        const now = Date.now() + (this.state.serverTimeOffset || 0);
         const remaining = Math.max(0, Math.ceil((ua.endTime - now) / 1000));
-        this.setState({ localTimer: Math.min(ROUND_TIMER_SEC, remaining) });
+        if (remaining !== this.state.localTimer) {
+          this.setState({ localTimer: Math.min(ROUND_TIMER_SEC, remaining) });
+        }
 
-        const canFinalize = !this.props.roomCode || this.props.isHost;
-        if (remaining === 0 && canFinalize && !this.state.isProcessingResult) {
-          this.setState({ isProcessingResult: true }, () => {
-            this.resultTimeout = setTimeout(() => this.finalizeCurrentPlayer(false), 600);
-          });
+        const canFinalize = !this.props.roomCode || isRoomCreator(this.state.roomData, this.props.userUid, this.props.isHost);
+        if (now >= ua.endTime && canFinalize && this.state.isConnected && !this.finalizeInFlight) {
+          if (now - this.lastFinalizeRetryAt >= 1000) {
+            this.lastFinalizeRetryAt = now;
+            this.finalizeInFlight = true;
+            this.setState({ isProcessingResult: true }, async () => {
+              try {
+                await this.finalizeCurrentPlayer(false);
+              } finally {
+                this.finalizeInFlight = false;
+              }
+            });
+          }
         }
       } else if (ua.status === 'paused' && typeof ua.pausedRemaining === 'number') {
-        this.setState({ localTimer: ua.pausedRemaining });
+        if (this.state.localTimer !== ua.pausedRemaining) {
+          this.setState({ localTimer: ua.pausedRemaining });
+        }
       } else if (ua.status !== 'active') {
         if (this.state.localTimer !== ROUND_TIMER_SEC && ua.status === 'waiting') {
           this.setState({ localTimer: ROUND_TIMER_SEC });
@@ -349,6 +364,10 @@ class UnsoldAuction extends Component {
         const curUa = current.unsoldAuction;
         if (curUa.status !== 'active' || String(curUa.activePlayerId) !== String(player.id)) {
           rejectedReason = 'Bidding round is no longer active.';
+          return;
+        }
+        if (curUa.endTime && bidTime >= curUa.endTime) {
+          rejectedReason = 'Countdown has expired for this player.';
           return;
         }
         const nonces = current.lastBidNonces || {};

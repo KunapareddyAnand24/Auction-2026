@@ -23,6 +23,15 @@ import {
   isPlaceholderImage,
 } from '../utils/auctionHelpers';
 import { exportTeamExcel, exportAllTeamsExcel } from '../utils/excelExport';
+import {
+  AUCTION_PHASES,
+  ROUND_DURATION_MS,
+  getAuctionPhase,
+  applyBidTransition,
+  applyFinalizeLotTransition,
+  selectNextAuctionLot,
+} from '../utils/auctionStateMachine';
+import { formatStatValue, getPlayerStatistics } from '../utils/playerStatsService';
 import VoiceChat from './VoiceChat';
 import LiveChatPanel from './LiveChatPanel';
 import TeamOwnerDashboard from './TeamOwnerDashboard';
@@ -67,6 +76,9 @@ class AuctionDashboard extends Component {
     this.roomListener = null;
     this.presenceListener = null;
     this.wasDisconnected = false;
+    this.finalizeInFlight = false;
+    this.advanceInFlight = false;
+    this.lastRetryAt = 0;
     this.roomRef = db && this.props.roomCode ? ref(db, `rooms/${this.props.roomCode}`) : null;
   }
 
@@ -77,22 +89,6 @@ class AuctionDashboard extends Component {
       this.listenToConnection();
     }
     this.startLocalTimer();
-  }
-
-  componentDidUpdate(prevProps, prevState) {
-    if (
-      this.props.isHost &&
-      prevState.localTimer > 0 &&
-      this.state.localTimer === 0 &&
-      this.state.roomData &&
-      this.state.roomData.status === 'active' &&
-      !this.state.roomData.paused &&
-      !this.state.isProcessingSold
-    ) {
-      this.setState({ isProcessingSold: true }, () => {
-        setTimeout(() => this.handleSold(false), 600);
-      });
-    }
   }
 
   componentWillUnmount() {
@@ -236,15 +232,47 @@ class AuctionDashboard extends Component {
 
   startLocalTimer = () => {
     this.timerInterval = setInterval(() => {
-      const { roomData, serverTimeOffset } = this.state;
-      if (roomData && roomData.endTime && roomData.status === 'active' && !roomData.paused) {
-        const now = Date.now() + serverTimeOffset;
+      const { roomData, serverTimeOffset, isConnected } = this.state;
+      if (!roomData) return;
+
+      const now = Date.now() + (serverTimeOffset || 0);
+      const phase = getAuctionPhase(roomData);
+      const isCreator = isRoomCreator(roomData, this.props.userUid, this.props.isHost);
+
+      if (roomData.endTime && roomData.status === 'active' && !roomData.paused) {
         const remaining = Math.max(0, Math.ceil((roomData.endTime - now) / 1000));
-        this.setState({ localTimer: Math.min(ROUND_TIMER_SEC, remaining) });
-      } else if (roomData && roomData.paused && typeof roomData.pausedRemaining === 'number') {
-        this.setState({ localTimer: roomData.pausedRemaining });
-      } else if (roomData && roomData.status !== 'active') {
-        this.setState({ localTimer: ROUND_TIMER_SEC });
+        if (remaining !== this.state.localTimer) {
+          this.setState({ localTimer: Math.min(ROUND_TIMER_SEC, remaining) });
+        }
+
+        // Authoritative deadline watchdog: fires even after refresh, tab switch, or reconnect
+        if (now >= roomData.endTime && isCreator && isConnected && !this.finalizeInFlight) {
+          if (now - this.lastRetryAt >= 1000) {
+            this.lastRetryAt = now;
+            this.handleSold(false);
+          }
+        }
+      } else if (roomData.paused && typeof roomData.pausedRemaining === 'number') {
+        if (this.state.localTimer !== roomData.pausedRemaining) {
+          this.setState({ localTimer: roomData.pausedRemaining });
+        }
+      } else if (
+        (phase === AUCTION_PHASES.SOLD || phase === AUCTION_PHASES.UNSOLD) &&
+        roomData.nextTransitionAt &&
+        now >= roomData.nextTransitionAt &&
+        isCreator &&
+        isConnected &&
+        !this.advanceInFlight
+      ) {
+        // Authoritative auto-advance watchdog: survives browser refresh during SOLD/UNSOLD display
+        if (now - this.lastRetryAt >= 1000) {
+          this.lastRetryAt = now;
+          this.advanceToNextPlayer();
+        }
+      } else if (roomData.status !== 'active') {
+        if (this.state.localTimer !== ROUND_TIMER_SEC) {
+          this.setState({ localTimer: ROUND_TIMER_SEC });
+        }
       }
     }, 250);
   };
@@ -282,7 +310,8 @@ class AuctionDashboard extends Component {
   };
 
   handleResume = async () => {
-    if (!this.roomRef || !this.state.roomData?.paused || !this.props.isHost) return;
+    if (!this.roomRef || !this.state.roomData?.paused) return;
+    if (!isRoomCreator(this.state.roomData, this.props.userUid, this.props.isHost)) return;
     const { serverTimeOffset, localTimer, roomData } = this.state;
     const now = Date.now() + serverTimeOffset;
     const secondsLeft = Math.max(3, roomData.pausedRemaining ?? localTimer ?? ROUND_TIMER_SEC);
@@ -296,19 +325,19 @@ class AuctionDashboard extends Component {
   };
 
   handleUnsoldClick = () => {
-    if (!this.props.isHost) return;
+    if (!isRoomCreator(this.state.roomData, this.props.userUid, this.props.isHost)) return;
     this.setState({ showUnsoldConfirm: true });
   };
 
   handleConfirmUnsold = async () => {
     this.setState({ showUnsoldConfirm: false });
-    if (!this.roomRef || !this.props.isHost) return;
-    this.setState({ isProcessingSold: true }, () => this.handleSold(true));
+    if (!this.roomRef || !isRoomCreator(this.state.roomData, this.props.userUid, this.props.isHost)) return;
+    this.handleSold(true, true);
   };
 
   handleForceSell = async () => {
-    if (!this.props.isHost || !this.state.roomData?.highestBidderId) return;
-    this.setState({ isProcessingSold: true }, () => this.handleSold(false));
+    if (!isRoomCreator(this.state.roomData, this.props.userUid, this.props.isHost) || !this.state.roomData?.highestBidderId) return;
+    this.handleSold(false, true);
   };
 
   getConfig = (data = this.state.roomData) => getRoomConfig(data);
@@ -394,92 +423,22 @@ class AuctionDashboard extends Component {
     try {
       const result = await runTransaction(this.roomRef, (current) => {
         if (!current) return current;
-        if (current.status !== 'active' || current.paused) {
-          rejectedReason = 'Bidding is paused or inactive.';
+        const outcome = applyBidTransition(current, {
+          teamId: team.id,
+          incrementCr,
+          bidTime,
+          bidNonce,
+          authorized: isAuthorizedTeamBidder(
+            toArray(current.teams).find((t) => String(t.id) === String(team.id)),
+            this.props.userUid,
+            this.props.isSpectator
+          ),
+        });
+        if (!outcome.committed) {
+          rejectedReason = outcome.reason;
           return;
         }
-        if (current.endTime && bidTime > current.endTime + 1500) {
-          rejectedReason = 'Countdown expired for this player.';
-          return;
-        }
-
-        const nonces = current.lastBidNonces || {};
-        if (nonces[bidNonce]) return;
-
-        const curTeam = toArray(current.teams).find((t) => String(t.id) === String(team.id));
-        if (!curTeam) {
-          rejectedReason = 'Team not found.';
-          return;
-        }
-        if (!isAuthorizedTeamBidder(curTeam, this.props.userUid, this.props.isSpectator)) {
-          rejectedReason = 'Not authorized to bid for this team.';
-          return;
-        }
-        const curCfg = getRoomConfig(current);
-        if (toArray(curTeam.players).length >= curCfg.maxSquadSize) {
-          rejectedReason = `Maximum squad size (${curCfg.maxSquadSize}) reached.`;
-          return;
-        }
-        if (String(current.highestBidderId) === String(curTeam.id)) {
-          rejectedReason = 'You already hold the highest bid.';
-          return;
-        }
-
-        const basePrice = round2(current.reAuctionBasePrice || player.basePrice || 0.25);
-        const curBid = round2(current.currentBid || basePrice);
-        const newBid = current.highestBidderId
-          ? round2(curBid + incrementCr)
-          : round2(incrementCr <= 0.25 ? basePrice : basePrice + incrementCr - 0.25);
-
-        if (current.highestBidderId && newBid <= curBid) {
-          rejectedReason = 'Bid must exceed current highest bid.';
-          return;
-        }
-        if (Number(curTeam.purse) < newBid) {
-          rejectedReason = `Insufficient purse (${formatINR(curTeam.purse)} remaining).`;
-          return;
-        }
-
-        const newEndTime = bidTime + ROUND_TIMER_SEC * 1000;
-        const bidKey = `bid_${bidTime}_${curTeam.id}`;
-        const bidRecord = {
-          teamId: curTeam.id,
-          teamName: curTeam.name,
-          ownerName: curTeam.ownerName || curTeam.name,
-          amount: newBid,
-          increment: incrementCr,
-          ts: bidTime,
-          time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
-          round: 'main',
-          nonce: bidNonce,
-        };
-
-        current.currentBid = newBid;
-        current.highestBidderId = curTeam.id;
-        current.highestBidderName = curTeam.name;
-        current.highestBidderOwner = curTeam.ownerName || curTeam.name;
-        current.endTime = newEndTime;
-
-        if (!current.bidHistory) current.bidHistory = {};
-        current.bidHistory[bidKey] = bidRecord;
-
-        if (!current.playerBidHistory) current.playerBidHistory = {};
-        const pKey = String(player.id);
-        if (!current.playerBidHistory[pKey]) current.playerBidHistory[pKey] = {};
-        current.playerBidHistory[pKey][bidKey] = bidRecord;
-
-        const nonceKeys = Object.keys(nonces);
-        const trimmedNonces = {};
-        nonceKeys.slice(-25).forEach((k) => { trimmedNonces[k] = true; });
-        trimmedNonces[bidNonce] = true;
-        current.lastBidNonces = trimmedNonces;
-
-        if (!current.activity) current.activity = {};
-        current.activity[bidKey] = makeActivityEntry(
-          'bid',
-          `${curTeam.name} (${curTeam.ownerName || curTeam.name}) bid ${formatINR(newBid)} on ${player.name}`
-        );
-        return current;
+        return outcome.data;
       });
 
       if (!result.committed && rejectedReason) {
@@ -500,101 +459,95 @@ class AuctionDashboard extends Component {
     }));
     await update(this.roomRef, {
       status: 'unsoldAuction',
+      auctionPhase: AUCTION_PHASES.COMPLETED,
+      nextTransitionAt: null,
       teams: teamsWithValidation,
       paused: false,
       'config/locked': true,
       mainAuctionEndedAt: new Date().toISOString(),
     });
-    await this.logActivity('system', 'Main auction closed. Advancing to Unsold Players Re-Auction.');
+    await this.logActivity('system', 'Main auction round completed. Advancing to Unsold Players Re-Auction.');
+  };
+
+  advanceToNextPlayer = async () => {
+    if (!this.roomRef || this.advanceInFlight) return;
+    const roomData = this.state.roomData;
+    if (!isRoomCreator(roomData, this.props.userUid, this.props.isHost)) return;
+
+    this.advanceInFlight = true;
+    try {
+      await update(this.roomRef, {
+        celebration: null,
+        nextTransitionAt: null,
+        auctionPhase: AUCTION_PHASES.NEXT_PLAYER,
+      });
+      await this.startAuctionForPlayer(-1);
+    } catch (err) {
+      console.error('advanceToNextPlayer failed, watchdog will retry:', err);
+    } finally {
+      this.advanceInFlight = false;
+    }
   };
 
   startAuctionForPlayer = async (index) => {
-    if (!this.props.isHost) return;
-    let playerIndex = index;
-    const pool = this.getPlayersPool();
+    const roomData = this.state.roomData;
+    if (!roomData || !isRoomCreator(roomData, this.props.userUid, this.props.isHost)) return;
 
-    if (index === -1) {
-      const { roomData } = this.state;
-      if (!roomData) return;
-      const unsoldPlayers = toArray(roomData.unsoldPlayers);
+    const pool = this.getPlayersPool(roomData);
+    const now = Date.now() + (this.state.serverTimeOffset || 0);
+    const decision = selectNextAuctionLot(roomData, {
+      fallbackPool: pool,
+      explicitIndex: index,
+      now,
+    });
 
-      const minBasePrice = Math.min(...pool.map((p) => Number(p.basePrice) || 0.25));
-      const allTeamsInactive = toArray(roomData.teams).every((t) =>
-        this.isTeamInactive(t, minBasePrice || 0.25)
-      );
-      if (allTeamsInactive) {
-        await this.finishAuction();
-        return;
-      }
-
-      const currentSet = roomData.currentSet || 1;
-      const soldIds = new Set();
-      const soldNames = new Set();
-      toArray(roomData.teams).forEach((t) => {
-        toArray(t.players).forEach((p) => {
-          if (p.id !== undefined) soldIds.add(String(p.id));
-          soldNames.add(String(p.name || '').trim().toLowerCase());
-        });
+    if (decision.action === 'COMPLETE_ROUND') {
+      this.setState({ isProcessingSold: false });
+      await update(this.roomRef, {
+        status: 'waiting',
+        auctionPhase: AUCTION_PHASES.COMPLETED,
+        nextTransitionAt: null,
+        celebration: null,
+        paused: false,
+        'config/locked': true,
+        mainAuctionCompletedAt: new Date().toISOString(),
       });
-      const unsoldIds = new Set(unsoldPlayers.map((p) => String(p.id)));
-      const unsoldNames = new Set(unsoldPlayers.map((p) => String(p.name || '').trim().toLowerCase()));
-
-      const availableInSet = pool
-        .map((p, i) => ({ ...p, originalIndex: i }))
-        .filter(
-          (p) =>
-            p.set === currentSet &&
-            !soldIds.has(String(p.id)) &&
-            !soldNames.has(String(p.name || '').trim().toLowerCase()) &&
-            !unsoldIds.has(String(p.id)) &&
-            !unsoldNames.has(String(p.name || '').trim().toLowerCase())
-        );
-
-      if (availableInSet.length === 0) {
-        const nextSet = currentSet + 1;
-        if (nextSet > 4 || !PLAYER_SETS[nextSet]) {
-          await this.finishAuction();
-          return;
-        }
-        this.setState({ setCelebration: PLAYER_SETS[currentSet], isProcessingSold: false });
-        await update(this.roomRef, {
-          currentSet: nextSet,
-          currentSetName: PLAYER_SETS[nextSet],
-        });
-        await this.logActivity('system', `Completed ${PLAYER_SETS[currentSet]}. Advancing to ${PLAYER_SETS[nextSet]}.`);
-        setTimeout(() => {
-          this.setState({ setCelebration: null });
-          this.startAuctionForPlayer(-1);
-        }, 2200);
-        return;
-      }
-
-      playerIndex = availableInSet[Math.floor(Math.random() * availableInSet.length)].originalIndex;
+      await this.logActivity('system', 'AUCTION ROUND COMPLETED. Ready to enter Unsold Players Re-Auction.');
+      return;
     }
 
-    const player = pool[playerIndex];
+    const { player, playerIndex, setNumber, roundNonce } = decision;
     if (!player) return;
-    const now = Date.now() + this.state.serverTimeOffset;
     const basePrice = round2(player.basePrice || 0.25);
-    this.setState({ isProcessingSold: false });
 
+    if (decision.action === 'ADVANCE_SET_AND_START') {
+      this.setState({ setCelebration: PLAYER_SETS[decision.previousSet] || `SET ${decision.previousSet}` });
+      setTimeout(() => this.setState({ setCelebration: null }), 1800);
+    }
+
+    this.setState({ isProcessingSold: false });
     try {
       await update(this.roomRef, {
         currentPlayerIndex: playerIndex,
         currentPlayerId: player.id,
+        currentSet: setNumber,
+        currentSetName: PLAYER_SETS[setNumber] || `SET ${setNumber}`,
         currentBid: basePrice,
         reAuctionBasePrice: null,
         highestBidderId: null,
         highestBidderName: null,
         highestBidderOwner: null,
-        endTime: now + ROUND_TIMER_SEC * 1000,
+        endTime: now + ROUND_DURATION_MS,
         status: 'active',
+        auctionPhase: AUCTION_PHASES.ACTIVE,
+        nextTransitionAt: null,
+        celebration: null,
         'config/locked': true,
         bidHistory: null,
         paused: false,
         pausedRemaining: null,
         resumeRequested: false,
-        roundNonce: `r_${player.id}_${now}`,
+        roundNonce,
       });
       await this.logActivity('system', `On the block: ${player.name} (${player.role}, Base ${formatINR(basePrice)})`);
     } catch (error) {
@@ -603,145 +556,50 @@ class AuctionDashboard extends Component {
     }
   };
 
-  handleSold = async (forceUnsold = false) => {
-    if (!this.roomRef || !this.props.isHost) {
+  handleSold = async (forceUnsold = false, bypassDeadlineCheck = false) => {
+    const roomData = this.state.roomData;
+    if (!this.roomRef || !isRoomCreator(roomData, this.props.userUid, this.props.isHost)) {
       this.setState({ isProcessingSold: false });
       return;
     }
+    if (this.finalizeInFlight) return;
+    this.finalizeInFlight = true;
+    this.setState({ isProcessingSold: true });
 
-    const expectedRoundNonce = this.state.roomData?.roundNonce;
-    const pool = this.getPlayersPool();
-    let finalOutcome = null;
+    const expectedRoundNonce = roomData?.roundNonce || null;
+    const pool = this.getPlayersPool(roomData);
+    const now = Date.now() + (this.state.serverTimeOffset || 0);
+    let outcomeResult = null;
 
     try {
       await runTransaction(this.roomRef, (current) => {
         if (!current) return current;
-        if (current.status !== 'active') return;
-        if (expectedRoundNonce && current.roundNonce && current.roundNonce !== expectedRoundNonce) {
+        const res = applyFinalizeLotTransition(current, {
+          now,
+          forceUnsold,
+          expectedRoundNonce,
+          fallbackPool: pool,
+          bypassDeadlineCheck: forceUnsold || bypassDeadlineCheck,
+        });
+        if (!res.committed) {
+          outcomeResult = res;
           return;
         }
-
-        const curPool = current.playersPool && current.playersPool.length > 0 ? current.playersPool : pool;
-        const player = curPool[current.currentPlayerIndex];
-        if (!player) return current;
-
-        const teams = toArray(current.teams);
-        const alreadySold = teams.some((t) =>
-          toArray(t.players).some(
-            (p) =>
-              String(p.id) === String(player.id) ||
-              String(p.name || '').trim().toLowerCase() === String(player.name || '').trim().toLowerCase()
-          )
-        );
-
-        const bidderId = forceUnsold ? null : current.highestBidderId;
-        const winningPrice = round2(current.currentBid || player.basePrice || 0.25);
-
-        const curCfg = getRoomConfig(current);
-        if (bidderId && !alreadySold) {
-          const buyingTeam = teams.find((t) => String(t.id) === String(bidderId));
-          if (buyingTeam && Number(buyingTeam.purse) >= winningPrice && toArray(buyingTeam.players).length < curCfg.maxSquadSize) {
-            current.teams = teams.map((t) => {
-              if (String(t.id) === String(bidderId)) {
-                return {
-                  ...t,
-                  purse: round2(Number(t.purse) - winningPrice),
-                  players: [
-                    ...toArray(t.players),
-                    {
-                      ...player,
-                      soldPrice: winningPrice,
-                      soldTo: t.name,
-                      soldAt: Date.now(),
-                      status: 'Sold',
-                      auctionStatus: 'Sold',
-                      auctionRound: 'main',
-                    },
-                  ],
-                };
-              }
-              return t;
-            });
-
-            const cel = {
-              type: 'sold',
-              playerName: player.name,
-              teamName: buyingTeam.name,
-              ownerName: buyingTeam.ownerName || buyingTeam.name,
-              price: winningPrice,
-              role: player.role,
-              rating: player.rating,
-              ts: Date.now(),
-            };
-            current.celebration = cel;
-            current.status = 'waiting';
-            current.paused = false;
-            current.pausedRemaining = null;
-            if (!current.activity) current.activity = {};
-            current.activity[`sold_${Date.now()}`] = makeActivityEntry(
-              'sold',
-              `SOLD: ${player.name} to ${buyingTeam.name} (${buyingTeam.ownerName || buyingTeam.name}) for ${formatINR(winningPrice)}`
-            );
-            finalOutcome = cel;
-            return current;
-          }
-        }
-
-        const unsoldList = toArray(current.unsoldPlayers);
-        const alreadyUnsold = unsoldList.some(
-          (p) =>
-            String(p.id) === String(player.id) ||
-            String(p.name || '').trim().toLowerCase() === String(player.name || '').trim().toLowerCase()
-        );
-        if (!alreadyUnsold && !alreadySold) {
-          unsoldList.push({
-            id: player.id,
-            name: player.name,
-            basePrice: player.basePrice || 0.25,
-            role: player.role,
-            iplTeam: player.iplTeam || '',
-            country: player.country || 'India',
-            rating: player.rating || null,
-          });
-          current.unsoldPlayers = unsoldList;
-        }
-        const cel = {
-          type: 'unsold',
-          playerName: player.name,
-          role: player.role,
-          rating: player.rating,
-          ts: Date.now(),
-        };
-        current.celebration = cel;
-        current.status = 'waiting';
-        current.paused = false;
-        current.pausedRemaining = null;
-        if (!current.activity) current.activity = {};
-        current.activity[`unsold_${Date.now()}`] = makeActivityEntry(
-          'unsold',
-          `UNSOLD: ${player.name} (${player.role}) queued for Re-Auction`
-        );
-        finalOutcome = cel;
-        return current;
+        outcomeResult = res;
+        return res.data;
       });
     } catch (err) {
-      console.error('handleSold transaction error:', err);
+      console.error('handleSold transaction error (watchdog will retry):', err);
+    } finally {
+      this.finalizeInFlight = false;
       this.setState({ isProcessingSold: false });
-      return;
     }
 
-    if (finalOutcome) {
-      const delayMs = finalOutcome.type === 'sold' ? 3200 : 2800;
-      setTimeout(async () => {
-        try {
-          await update(this.roomRef, { celebration: null });
-          this.startAuctionForPlayer(-1);
-        } catch {
-          this.setState({ isProcessingSold: false });
-        }
-      }, delayMs);
-    } else {
-      this.setState({ isProcessingSold: false });
+    if (outcomeResult?.committed && outcomeResult?.celebration) {
+      this.setState({
+        soldCelebration: outcomeResult.outcome === 'SOLD' ? outcomeResult.celebration : null,
+        unsoldCelebration: outcomeResult.outcome === 'UNSOLD' ? outcomeResult.celebration : null,
+      });
     }
   };
 
@@ -1113,7 +971,28 @@ class AuctionDashboard extends Component {
         {/* TAB 1: LIVE AUCTION — THREE-COLUMN BROADCAST TERMINAL */}
         {activeTab === 'live' && (
           <div className="t-panel-enter">
-            {this.props.isHost && roomData.status === 'waiting' && !this.state.isProcessingSold && !soldCelebration && !unsoldCelebration && !setCelebration && (
+            {getAuctionPhase(roomData) === AUCTION_PHASES.COMPLETED && (
+              <div className="t-ready-bar" style={{ borderColor: '#20B982' }}>
+                <div>
+                  <div className="t-player-kicker text-success">Auction Round Completed</div>
+                  <div className="text-xl font-extrabold text-primary">Main Auction Finished</div>
+                  <div className="text-xs text-secondary mt-0.5">
+                    Total Sold: <strong className="text-success">{soldTimeline.length}</strong> · Total Unsold: <strong className="text-danger">{unsoldPlayers.length}</strong>
+                  </div>
+                </div>
+                {canEditConfig && (
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={this.finishAuction}
+                  >
+                    Proceed to Unsold Players Re-Auction
+                  </button>
+                )}
+              </div>
+            )}
+
+            {canEditConfig && getAuctionPhase(roomData) !== AUCTION_PHASES.COMPLETED && roomData.status === 'waiting' && !this.state.isProcessingSold && !soldCelebration && !unsoldCelebration && !setCelebration && (
               <div className="t-ready-bar">
                 <div>
                   <div className="t-player-kicker">Auction Control Ready</div>
@@ -1379,29 +1258,53 @@ class AuctionDashboard extends Component {
                   <span className={`t-pill ${livePillClass}`}>{liveStatusText}</span>
                 </div>
 
-                {/* Career Statistics Strip */}
-                <div className="t-career-stats-strip">
-                  <div className="t-career-stat-cell">
-                    <div className="t-career-stat-label">Matches</div>
-                    <div className="t-career-stat-value">{player.stats?.matches ?? 0}</div>
-                  </div>
-                  <div className="t-career-stat-cell">
-                    <div className="t-career-stat-label">Runs</div>
-                    <div className="t-career-stat-value">{player.stats?.runs ?? 0}</div>
-                  </div>
-                  <div className="t-career-stat-cell">
-                    <div className="t-career-stat-label">Strike Rate</div>
-                    <div className="t-career-stat-value">{player.stats?.strikeRate ?? 0}</div>
-                  </div>
-                  <div className="t-career-stat-cell">
-                    <div className="t-career-stat-label">Wickets</div>
-                    <div className="t-career-stat-value">{player.stats?.wickets ?? 0}</div>
-                  </div>
-                  <div className="t-career-stat-cell">
-                    <div className="t-career-stat-label">Economy</div>
-                    <div className="t-career-stat-value">{player.stats?.economy ?? 0}</div>
-                  </div>
-                </div>
+                {/* Verified Career Statistics Panel (Zero Fabrication — Shows N/A When Unavailable) */}
+                {(() => {
+                  const pStats = getPlayerStatistics(player, roomData.customPlayerStats || null);
+                  const b = pStats.batting;
+                  const bw = pStats.bowling;
+                  return (
+                    <div style={{ borderTop: '1px solid #293142' }}>
+                      <div className="flex justify-between items-center flex-wrap gap-2 px-5 py-2.5" style={{ background: '#10141D', borderBottom: '1px solid #293142' }}>
+                        <span className="t-card-title">
+                          {pStats.competition} Career Statistics
+                        </span>
+                        <span className={`t-pill ${pStats.hasStats ? 't-pill--live' : 't-pill--neutral'}`}>
+                          {pStats.hasStats ? `${pStats.season} · ${pStats.source}` : 'Stats Unavailable (N/A)'}
+                        </span>
+                      </div>
+
+                      <div className="t-career-stats-strip">
+                        <div className="t-career-stat-cell">
+                          <div className="t-career-stat-label">Matches</div>
+                          <div className="t-career-stat-value">{formatStatValue(b.matches, pStats.hasStats)}</div>
+                        </div>
+                        <div className="t-career-stat-cell">
+                          <div className="t-career-stat-label">Runs</div>
+                          <div className="t-career-stat-value">{formatStatValue(b.runs, pStats.hasStats)}</div>
+                        </div>
+                        <div className="t-career-stat-cell">
+                          <div className="t-career-stat-label">Strike Rate</div>
+                          <div className="t-career-stat-value">{formatStatValue(b.strikeRate, pStats.hasStats && b.strikeRate !== null, 1)}</div>
+                        </div>
+                        <div className="t-career-stat-cell">
+                          <div className="t-career-stat-label">Wickets</div>
+                          <div className="t-career-stat-value">{formatStatValue(bw.wickets, pStats.hasStats)}</div>
+                        </div>
+                        <div className="t-career-stat-cell">
+                          <div className="t-career-stat-label">Economy</div>
+                          <div className="t-career-stat-value">{formatStatValue(bw.economy, pStats.hasStats && bw.economy !== null, 2)}</div>
+                        </div>
+                      </div>
+
+                      {!pStats.hasStats && (
+                        <div className="px-5 py-2 text-[11px] text-secondary" style={{ background: '#10141D', borderTop: '1px solid #293142' }}>
+                          No verified IPL career statistics are currently stored for {player.name}. Unavailable fields display N/A rather than fabricated zeros.
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
               </section>
 
               {/* RIGHT COLUMN — TEAM BIDDING STATUS */}

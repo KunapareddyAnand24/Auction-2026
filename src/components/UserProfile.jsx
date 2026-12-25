@@ -1,6 +1,6 @@
 import React, { Component } from 'react';
 import { firestore, auth } from '../firebase';
-import { collection, query, where, getDocs, orderBy } from 'firebase/firestore';
+import { collection, query, where, getDocs } from 'firebase/firestore';
 
 class UserProfile extends Component {
     state = {
