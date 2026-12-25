@@ -1,7 +1,7 @@
 import React, { Component } from 'react';
 import { createPortal } from 'react-dom';
 import { db } from '../firebase';
-import { ref, update, onValue, runTransaction, set, onDisconnect, push } from 'firebase/database';
+import { ref, update, onValue, runTransaction, set, onDisconnect, push, get, query, limitToLast } from 'firebase/database';
 import { PLAYER_SETS } from '../data/playersData';
 import { round2 } from '../utils/fantasyScoring';
 import {
@@ -26,9 +26,10 @@ import { exportTeamExcel, exportAllTeamsExcel } from '../utils/excelExport';
 import {
   AUCTION_PHASES,
   ROUND_DURATION_MS,
+  SOLD_DISPLAY_MS,
+  UNSOLD_DISPLAY_MS,
   getAuctionPhase,
-  applyBidTransition,
-  applyFinalizeLotTransition,
+  isPlayerAlreadySold,
   selectNextAuctionLot,
 } from '../utils/auctionStateMachine';
 import { formatStatValue, getPlayerStatistics } from '../utils/playerStatsService';
@@ -38,6 +39,8 @@ import TeamOwnerDashboard from './TeamOwnerDashboard';
 import AuctionStatsPanel from './AuctionStatsPanel';
 import PlayerExplorer from './PlayerExplorer';
 import RoomConfigPanel from './RoomConfigPanel';
+
+const wikiImageCache = new Map();
 
 class AuctionDashboard extends Component {
   constructor(props) {
@@ -79,6 +82,10 @@ class AuctionDashboard extends Component {
     this.finalizeInFlight = false;
     this.advanceInFlight = false;
     this.lastRetryAt = 0;
+    this.autoAdvanceTimer = null;
+    this.subListeners = [];
+    this.playersPoolCache = null;
+    this.liveSnapshot = {};
     this.roomRef = db && this.props.roomCode ? ref(db, `rooms/${this.props.roomCode}`) : null;
   }
 
@@ -96,10 +103,14 @@ class AuctionDashboard extends Component {
     clearTimeout(this.celebrationTimeout);
     clearTimeout(this.reconnectFlashTimeout);
     clearTimeout(this.bidErrorTimeout);
+    clearTimeout(this.autoAdvanceTimer);
+    clearTimeout(this.flushTimer);
     if (this.roomListener) this.roomListener();
     if (this.offsetListener) this.offsetListener();
     if (this.connListener) this.connListener();
     if (this.presenceListener) this.presenceListener();
+    this.subListeners.forEach((unsub) => { if (typeof unsub === 'function') unsub(); });
+    this.subListeners = [];
   }
 
   listenToServerOffset = () => {
@@ -155,65 +166,130 @@ class AuctionDashboard extends Component {
 
   listenToRoom = () => {
     if (!db || !this.roomRef) return;
-    this.roomListener = onValue(this.roomRef, (snapshot) => {
-      const data = snapshot.val();
-      if (!data) return;
+    const code = this.props.roomCode;
 
-      const prevIndex = this.state.roomData ? this.state.roomData.currentPlayerIndex : -1;
-      const prevCelTs = this.state.roomData?.celebration?.ts || null;
-      this.setState({ roomData: data });
-
-      const currentPool = this.getPlayersPool(data);
-      if (data.currentPlayerIndex !== prevIndex && currentPool[data.currentPlayerIndex]) {
-        this.fetchPlayerImage(currentPool[data.currentPlayerIndex].name);
-      }
-
-      const history = data.bidHistory
-        ? toArray(data.bidHistory).sort((a, b) => (b.ts || 0) - (a.ts || 0))
-        : [];
-      this.setState({ bidHistory: history });
-
-      const cel = data.celebration;
-      if (cel && cel.ts && cel.ts !== prevCelTs) {
-        if (cel.type === 'sold') {
-          this.setState({ soldCelebration: cel, unsoldCelebration: null });
-          clearTimeout(this.celebrationTimeout);
-          this.celebrationTimeout = setTimeout(() => {
-            this.setState({ soldCelebration: null });
-          }, 3200);
-        } else if (cel.type === 'unsold') {
-          this.setState({ unsoldCelebration: cel, soldCelebration: null });
-          clearTimeout(this.celebrationTimeout);
-          this.celebrationTimeout = setTimeout(() => {
-            this.setState({ unsoldCelebration: null });
-          }, 2800);
+    // 1. Fetch static 110KB playersPool EXACTLY ONCE (never re-downloaded on every bid/chat/presence ping)
+    get(ref(db, `rooms/${code}/playersPool`))
+      .then((snap) => {
+        if (snap.exists()) {
+          this.playersPoolCache = snap.val();
+          this.flushRoomSnapshot({});
         }
-      }
+      })
+      .catch(() => {});
 
-      if (data.teams) {
-        const timeline = [];
-        toArray(data.teams).forEach((t) => {
-          toArray(t.players).forEach((p) => {
-            timeline.push({ ...p, teamName: t.name, ownerName: t.ownerName, teamId: t.id });
+    // 2. Fetch compact live metadata keys via lightweight individual listeners (prevents 200KB+ lag!)
+    const scalarFields = [
+      'status',
+      'auctionPhase',
+      'currentPlayerIndex',
+      'currentPlayerId',
+      'currentBid',
+      'highestBidderId',
+      'highestBidderName',
+      'highestBidderOwner',
+      'endTime',
+      'paused',
+      'pausedRemaining',
+      'resumeRequested',
+      'roundNonce',
+      'nextTransitionAt',
+      'currentSet',
+      'currentSetName',
+      'reAuctionBasePrice',
+      'hostUid',
+      'config',
+      'customPlayerStats',
+    ];
+
+    this.flushTimer = null;
+    this.flushRoomSnapshot = (patch) => {
+      Object.assign(this.liveSnapshot, patch);
+      if (this.flushTimer) return;
+      this.flushTimer = setTimeout(() => {
+        this.flushTimer = null;
+        const data = {
+          ...this.liveSnapshot,
+          playersPool: this.playersPoolCache || this.props.players || [],
+        };
+        const prevIndex = this.state.roomData ? this.state.roomData.currentPlayerIndex : -1;
+        const prevCelTs = this.state.roomData?.celebration?.ts || null;
+
+        const nextState = { roomData: data };
+        if (data.bidHistory !== undefined) {
+          nextState.bidHistory = data.bidHistory
+            ? toArray(data.bidHistory).sort((a, b) => (b.ts || 0) - (a.ts || 0))
+            : [];
+        }
+
+        if (data.teams) {
+          const timeline = [];
+          toArray(data.teams).forEach((t) => {
+            toArray(t.players).forEach((p) => {
+              timeline.push({ ...p, teamName: t.name, ownerName: t.ownerName, teamId: t.id });
+            });
           });
-        });
-        timeline.sort((a, b) => (b.soldAt || 0) - (a.soldAt || 0));
-        this.setState({ soldTimeline: timeline });
-      }
+          timeline.sort((a, b) => (b.soldAt || 0) - (a.soldAt || 0));
+          nextState.soldTimeline = timeline;
+        }
+
+        const cel = data.celebration;
+        if (cel && cel.ts && cel.ts !== prevCelTs) {
+          if (cel.type === 'sold') {
+            nextState.soldCelebration = cel;
+            nextState.unsoldCelebration = null;
+            clearTimeout(this.celebrationTimeout);
+            this.celebrationTimeout = setTimeout(() => this.setState({ soldCelebration: null }), SOLD_DISPLAY_MS);
+          } else if (cel.type === 'unsold') {
+            nextState.unsoldCelebration = cel;
+            nextState.soldCelebration = null;
+            clearTimeout(this.celebrationTimeout);
+            this.celebrationTimeout = setTimeout(() => this.setState({ unsoldCelebration: null }), UNSOLD_DISPLAY_MS);
+          }
+        }
+
+        this.setState(nextState);
+
+        const currentPool = this.getPlayersPool(data);
+        if (data.currentPlayerIndex !== prevIndex && currentPool[data.currentPlayerIndex]) {
+          this.fetchPlayerImage(currentPool[data.currentPlayerIndex].name);
+        }
+      }, 40);
+    };
+
+    scalarFields.forEach((field) => {
+      const unsub = onValue(ref(db, `rooms/${code}/${field}`), (snap) => {
+        this.flushRoomSnapshot({ [field]: snap.val() });
+      });
+      this.subListeners.push(unsub);
     });
 
-    const presenceRef = ref(db, `rooms/${this.props.roomCode}/presence`);
+    this.subListeners.push(
+      onValue(ref(db, `rooms/${code}/teams`), (snap) => this.flushRoomSnapshot({ teams: snap.val() || [] })),
+      onValue(ref(db, `rooms/${code}/unsoldPlayers`), (snap) => this.flushRoomSnapshot({ unsoldPlayers: snap.val() || [] })),
+      onValue(ref(db, `rooms/${code}/bidHistory`), (snap) => this.flushRoomSnapshot({ bidHistory: snap.val() || null })),
+      onValue(ref(db, `rooms/${code}/celebration`), (snap) => this.flushRoomSnapshot({ celebration: snap.val() || null })),
+      onValue(query(ref(db, `rooms/${code}/activity`), limitToLast(30)), (snap) => this.flushRoomSnapshot({ activity: snap.val() || {} }))
+    );
+
+    const presenceRef = ref(db, `rooms/${code}/presence`);
     this.presenceListener = onValue(presenceRef, (snap) => {
       this.setState({ onlinePresence: toArray(snap.val()) });
     });
   };
 
   getPlayersPool = (data = this.state.roomData) => {
+    if (this.playersPoolCache && this.playersPoolCache.length > 0) return this.playersPoolCache;
     if (data?.playersPool && data.playersPool.length > 0) return data.playersPool;
     return this.props.players || [];
   };
 
   fetchPlayerImage = async (playerName) => {
+    if (!playerName) return;
+    if (wikiImageCache.has(playerName)) {
+      this.setState({ currentPlayerImage: wikiImageCache.get(playerName), photoFailed: false });
+      return;
+    }
     this.setState({ currentPlayerImage: null, photoFailed: false });
     try {
       const res = await fetch(
@@ -222,11 +298,13 @@ class AuctionDashboard extends Component {
       const data = await res.json();
       const pages = data?.query?.pages || {};
       const pageId = Object.keys(pages)[0];
-      if (pageId && pageId !== '-1' && pages[pageId].original?.source) {
-        this.setState({ currentPlayerImage: pages[pageId].original.source, photoFailed: false });
+      const src = pageId && pageId !== '-1' && pages[pageId].original?.source ? pages[pageId].original.source : null;
+      wikiImageCache.set(playerName, src);
+      if (src) {
+        this.setState({ currentPlayerImage: src, photoFailed: false });
       }
     } catch {
-      // gracefully fall back to stored image or clean monochrome badge
+      wikiImageCache.set(playerName, null);
     }
   };
 
@@ -247,9 +325,9 @@ class AuctionDashboard extends Component {
 
         // Authoritative deadline watchdog: fires even after refresh, tab switch, or reconnect
         if (now >= roomData.endTime && isCreator && isConnected && !this.finalizeInFlight) {
-          if (now - this.lastRetryAt >= 1000) {
+          if (now - this.lastRetryAt >= 900) {
             this.lastRetryAt = now;
-            this.handleSold(false);
+            this.handleSold(false, false);
           }
         }
       } else if (roomData.paused && typeof roomData.pausedRemaining === 'number') {
@@ -264,8 +342,7 @@ class AuctionDashboard extends Component {
         isConnected &&
         !this.advanceInFlight
       ) {
-        // Authoritative auto-advance watchdog: survives browser refresh during SOLD/UNSOLD display
-        if (now - this.lastRetryAt >= 1000) {
+        if (now - this.lastRetryAt >= 900) {
           this.lastRetryAt = now;
           this.advanceToNextPlayer();
         }
@@ -274,7 +351,7 @@ class AuctionDashboard extends Component {
           this.setState({ localTimer: ROUND_TIMER_SEC });
         }
       }
-    }, 250);
+    }, 500);
   };
 
   showBidError = (msg) => {
@@ -299,6 +376,7 @@ class AuctionDashboard extends Component {
       paused: true,
       pausedRemaining: this.state.localTimer,
       resumeRequested: false,
+      'biddingState/locked': true,
     });
     await this.logActivity('pause', `Auction paused by ${this.props.userName || 'Participant'} (${this.state.localTimer}s remaining)`);
   };
@@ -320,6 +398,8 @@ class AuctionDashboard extends Component {
       pausedRemaining: null,
       resumeRequested: false,
       endTime: now + secondsLeft * 1000,
+      'biddingState/locked': false,
+      'biddingState/endTime': now + secondsLeft * 1000,
     });
     await this.logActivity('resume', `Auction resumed by Admin (${secondsLeft}s remaining)`);
   };
@@ -400,6 +480,11 @@ class AuctionDashboard extends Component {
     return false;
   };
 
+  /**
+   * FAST, ZERO-LAG BIDDING:
+   * Uses a tiny (~200 byte) transaction on rooms/<code>/biddingState instead of locking the entire
+   * 110KB+ root room node (zero contention with chat, presence, or playersPool!).
+   */
   handleBid = async (team, incrementCr = 0.25) => {
     if (this.props.isSpectator) {
       this.showBidError('Spectators cannot place bids.');
@@ -416,33 +501,116 @@ class AuctionDashboard extends Component {
     const player = pool[roomData.currentPlayerIndex];
     if (!player) return;
 
+    const cfg = this.getConfig(roomData);
+    const latestTeam = toArray(roomData.teams).find((t) => String(t.id) === String(team.id));
+    if (!latestTeam) return;
+    if (!isAuthorizedTeamBidder(latestTeam, this.props.userUid, this.props.isSpectator)) {
+      this.showBidError('Not authorized to bid for this team.');
+      return;
+    }
+    if (toArray(latestTeam.players).length >= cfg.maxSquadSize) {
+      this.showBidError(`Maximum squad size (${cfg.maxSquadSize}) reached.`);
+      return;
+    }
+
     const bidNonce = generateBidNonce(team.id);
     const bidTime = Date.now() + (serverTimeOffset || 0);
+    const basePrice = round2(roomData.reAuctionBasePrice || player.basePrice || 0.25);
+    const roundNonce = roomData.roundNonce || `lot_${roomData.currentPlayerIndex}_${player.id}`;
+    const bidStateRef = ref(db, `rooms/${this.props.roomCode}/biddingState`);
     let rejectedReason = null;
+    let winningRecord = null;
+    let newEndTime = bidTime + ROUND_DURATION_MS;
 
     try {
-      const result = await runTransaction(this.roomRef, (current) => {
-        if (!current) return current;
-        const outcome = applyBidTransition(current, {
-          teamId: team.id,
-          incrementCr,
-          bidTime,
-          bidNonce,
-          authorized: isAuthorizedTeamBidder(
-            toArray(current.teams).find((t) => String(t.id) === String(team.id)),
-            this.props.userUid,
-            this.props.isSpectator
-          ),
-        });
-        if (!outcome.committed) {
-          rejectedReason = outcome.reason;
+      const result = await runTransaction(bidStateRef, (cur) => {
+        const state = cur && cur.roundNonce === roundNonce
+          ? cur
+          : {
+              roundNonce,
+              currentBid: round2(roomData.currentBid || basePrice),
+              highestBidderId: roomData.highestBidderId || null,
+              highestBidderName: roomData.highestBidderName || null,
+              highestBidderOwner: roomData.highestBidderOwner || null,
+              endTime: roomData.endTime || (bidTime + ROUND_DURATION_MS),
+              locked: false,
+              lastNonce: null,
+            };
+
+        if (state.locked) {
+          rejectedReason = 'Lot is being finalized.';
           return;
         }
-        return outcome.data;
+        if (state.endTime && bidTime >= state.endTime) {
+          rejectedReason = 'Countdown expired for this player.';
+          return;
+        }
+        if (state.lastNonce === bidNonce) return;
+        if (String(state.highestBidderId) === String(latestTeam.id)) {
+          rejectedReason = 'You already hold the highest bid.';
+          return;
+        }
+
+        const curBid = round2(state.currentBid || basePrice);
+        const inc = round2(incrementCr || 0.25);
+        const newBid = state.highestBidderId
+          ? round2(curBid + inc)
+          : round2(inc <= 0.25 ? basePrice : basePrice + inc - 0.25);
+
+        if (state.highestBidderId && newBid <= curBid) {
+          rejectedReason = 'Bid must exceed current highest bid.';
+          return;
+        }
+        if (Number(latestTeam.purse) < newBid) {
+          rejectedReason = `Insufficient purse (${formatINR(latestTeam.purse)} remaining).`;
+          return;
+        }
+
+        newEndTime = bidTime + ROUND_DURATION_MS;
+        winningRecord = {
+          teamId: latestTeam.id,
+          teamName: latestTeam.name,
+          ownerName: latestTeam.ownerName || latestTeam.name,
+          amount: newBid,
+          increment: inc,
+          ts: bidTime,
+          time: new Date(bidTime).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+          round: 'main',
+          nonce: bidNonce,
+        };
+
+        return {
+          roundNonce,
+          currentBid: newBid,
+          highestBidderId: latestTeam.id,
+          highestBidderName: latestTeam.name,
+          highestBidderOwner: latestTeam.ownerName || latestTeam.name,
+          endTime: newEndTime,
+          locked: false,
+          lastNonce: bidNonce,
+        };
       });
 
-      if (!result.committed && rejectedReason) {
-        this.showBidError(rejectedReason);
+      if (!result.committed) {
+        if (rejectedReason) this.showBidError(rejectedReason);
+        return;
+      }
+
+      if (winningRecord) {
+        const bidKey = `bid_${bidTime}_${latestTeam.id}`;
+        await update(this.roomRef, {
+          currentBid: winningRecord.amount,
+          highestBidderId: winningRecord.teamId,
+          highestBidderName: winningRecord.teamName,
+          highestBidderOwner: winningRecord.ownerName,
+          endTime: newEndTime,
+          [`bidHistory/${bidKey}`]: winningRecord,
+          [`playerBidHistory/${player.id}/${bidKey}`]: winningRecord,
+          [`activity/${bidKey}`]: makeActivityEntry(
+            'bid',
+            `${winningRecord.teamName} (${winningRecord.ownerName}) bid ${formatINR(winningRecord.amount)} on ${player.name}`
+          ),
+        });
       }
     } catch (error) {
       console.error('Bid transaction failed:', error);
@@ -474,13 +642,9 @@ class AuctionDashboard extends Component {
     const roomData = this.state.roomData;
     if (!isRoomCreator(roomData, this.props.userUid, this.props.isHost)) return;
 
+    clearTimeout(this.autoAdvanceTimer);
     this.advanceInFlight = true;
     try {
-      await update(this.roomRef, {
-        celebration: null,
-        nextTransitionAt: null,
-        auctionPhase: AUCTION_PHASES.NEXT_PLAYER,
-      });
       await this.startAuctionForPlayer(-1);
     } catch (err) {
       console.error('advanceToNextPlayer failed, watchdog will retry:', err);
@@ -526,6 +690,7 @@ class AuctionDashboard extends Component {
     }
 
     this.setState({ isProcessingSold: false });
+    const newEndTime = now + ROUND_DURATION_MS;
     try {
       await update(this.roomRef, {
         currentPlayerIndex: playerIndex,
@@ -537,7 +702,7 @@ class AuctionDashboard extends Component {
         highestBidderId: null,
         highestBidderName: null,
         highestBidderOwner: null,
-        endTime: now + ROUND_DURATION_MS,
+        endTime: newEndTime,
         status: 'active',
         auctionPhase: AUCTION_PHASES.ACTIVE,
         nextTransitionAt: null,
@@ -548,14 +713,34 @@ class AuctionDashboard extends Component {
         pausedRemaining: null,
         resumeRequested: false,
         roundNonce,
+        biddingState: {
+          roundNonce,
+          currentBid: basePrice,
+          highestBidderId: null,
+          highestBidderName: null,
+          highestBidderOwner: null,
+          endTime: newEndTime,
+          locked: false,
+          lastNonce: null,
+        },
+        [`activity/lot_${now}`]: makeActivityEntry(
+          'system',
+          `On the block: ${player.name} (${player.role}, Base ${formatINR(basePrice)})`
+        ),
       });
-      await this.logActivity('system', `On the block: ${player.name} (${player.role}, Base ${formatINR(basePrice)})`);
     } catch (error) {
       console.error('Failed to start auction:', error);
       this.showBidError(`Error starting player: ${error.message}`);
     }
   };
 
+  /**
+   * FAST, CRASH-PROOF, IDEMPOTENT FINALIZATION:
+   *  1. Acquires a tiny (~80 byte) lock at finalizationLock/<roundNonce> so the lot is settled EXACTLY ONCE.
+   *  2. Fetches fresh teams + biddingState directly from server (never stale UI state!).
+   *  3. Performs ONE atomic multi-path update (never re-writes 110KB playersPool!).
+   *  4. Schedules immediate auto-advance timer AND persists nextTransitionAt for refresh recovery.
+   */
   handleSold = async (forceUnsold = false, bypassDeadlineCheck = false) => {
     const roomData = this.state.roomData;
     if (!this.roomRef || !isRoomCreator(roomData, this.props.userUid, this.props.isHost)) {
@@ -566,40 +751,166 @@ class AuctionDashboard extends Component {
     this.finalizeInFlight = true;
     this.setState({ isProcessingSold: true });
 
-    const expectedRoundNonce = roomData?.roundNonce || null;
+    const code = this.props.roomCode;
     const pool = this.getPlayersPool(roomData);
+    const player = pool[roomData.currentPlayerIndex];
+    if (!player) {
+      this.finalizeInFlight = false;
+      this.setState({ isProcessingSold: false });
+      return;
+    }
+
     const now = Date.now() + (this.state.serverTimeOffset || 0);
-    let outcomeResult = null;
+    const roundNonce = roomData.roundNonce || `lot_${roomData.currentPlayerIndex}_${player.id}`;
+    const lockRef = ref(db, `rooms/${code}/finalizationLock/${roundNonce}`);
+    const bidStateRef = ref(db, `rooms/${code}/biddingState`);
 
     try {
-      await runTransaction(this.roomRef, (current) => {
-        if (!current) return current;
-        const res = applyFinalizeLotTransition(current, {
-          now,
-          forceUnsold,
-          expectedRoundNonce,
-          fallbackPool: pool,
-          bypassDeadlineCheck: forceUnsold || bypassDeadlineCheck,
-        });
-        if (!res.committed) {
-          outcomeResult = res;
-          return;
-        }
-        outcomeResult = res;
-        return res.data;
+      // Step 1: Tiny atomic lock — prevents duplicate sales even across retries / multiple tabs
+      const lockRes = await runTransaction(lockRef, (existing) => {
+        if (existing) return; // already finalized or being finalized
+        return { lockedAt: now, playerId: player.id };
       });
+      if (!lockRes.committed) {
+        return;
+      }
+
+      // Step 2: Lock bidding immediately so late bids are rejected
+      await update(bidStateRef, { locked: true }).catch(() => {});
+
+      // Step 3: Read authoritative latest teams, unsoldPlayers, and biddingState (tiny payloads!)
+      const [teamsSnap, unsoldSnap, bidSnap] = await Promise.all([
+        get(ref(db, `rooms/${code}/teams`)),
+        get(ref(db, `rooms/${code}/unsoldPlayers`)),
+        get(bidStateRef),
+      ]);
+
+      const teams = toArray(teamsSnap.val());
+      const unsoldList = toArray(unsoldSnap.val());
+      const latestBid = bidSnap.val() || {};
+      const cfg = this.getConfig(roomData);
+
+      // Guard early auto-finalize if a last-second bid just extended endTime
+      const serverEndTime = latestBid.endTime || roomData.endTime;
+      if (!forceUnsold && !bypassDeadlineCheck && serverEndTime && now < serverEndTime) {
+        await set(lockRef, null);
+        await update(bidStateRef, { locked: false });
+        return;
+      }
+
+      const bidderId = forceUnsold ? null : (latestBid.highestBidderId ?? roomData.highestBidderId);
+      const winningPrice = round2(latestBid.currentBid || roomData.currentBid || player.basePrice || 0.25);
+      const alreadySold = isPlayerAlreadySold(teams, player);
+      const buyingTeam = bidderId && !alreadySold
+        ? teams.find((t) => String(t.id) === String(bidderId))
+        : null;
+
+      if (buyingTeam && Number(buyingTeam.purse) >= winningPrice && toArray(buyingTeam.players).length < cfg.maxSquadSize) {
+        const updatedTeams = teams.map((t) => {
+          if (String(t.id) === String(bidderId)) {
+            return {
+              ...t,
+              purse: round2(Number(t.purse) - winningPrice),
+              players: [
+                ...toArray(t.players),
+                {
+                  ...player,
+                  soldPrice: winningPrice,
+                  soldTo: t.name,
+                  soldAt: now,
+                  status: 'Sold',
+                  auctionStatus: 'Sold',
+                  auctionRound: 'main',
+                },
+              ],
+            };
+          }
+          return t;
+        });
+
+        const cel = {
+          type: 'sold',
+          playerName: player.name,
+          playerId: player.id,
+          teamId: buyingTeam.id,
+          teamName: buyingTeam.name,
+          ownerName: buyingTeam.ownerName || buyingTeam.name,
+          price: winningPrice,
+          role: player.role,
+          rating: player.rating || null,
+          ts: now,
+        };
+
+        await update(this.roomRef, {
+          teams: updatedTeams,
+          celebration: cel,
+          status: 'waiting',
+          auctionPhase: AUCTION_PHASES.SOLD,
+          paused: false,
+          pausedRemaining: null,
+          nextTransitionAt: now + SOLD_DISPLAY_MS,
+          [`activity/sold_${now}`]: makeActivityEntry(
+            'sold',
+            `SOLD: ${player.name} to ${buyingTeam.name} (${buyingTeam.ownerName || buyingTeam.name}) for ${formatINR(winningPrice)}`
+          ),
+        });
+
+        clearTimeout(this.autoAdvanceTimer);
+        this.autoAdvanceTimer = setTimeout(() => this.advanceToNextPlayer(), SOLD_DISPLAY_MS);
+      } else {
+        const alreadyUnsold = unsoldList.some(
+          (p) =>
+            String(p.id) === String(player.id) ||
+            String(p.name || '').trim().toLowerCase() === String(player.name || '').trim().toLowerCase()
+        );
+        const nextUnsold = !alreadyUnsold && !alreadySold
+          ? [
+              ...unsoldList,
+              {
+                id: player.id,
+                name: player.name,
+                basePrice: player.basePrice || 0.25,
+                role: player.role,
+                iplTeam: player.iplTeam || '',
+                country: player.country || 'India',
+                rating: player.rating || null,
+              },
+            ]
+          : unsoldList;
+
+        const cel = {
+          type: 'unsold',
+          playerName: player.name,
+          playerId: player.id,
+          role: player.role,
+          rating: player.rating || null,
+          ts: now,
+        };
+
+        await update(this.roomRef, {
+          unsoldPlayers: nextUnsold,
+          celebration: cel,
+          status: 'waiting',
+          auctionPhase: AUCTION_PHASES.UNSOLD,
+          paused: false,
+          pausedRemaining: null,
+          nextTransitionAt: now + UNSOLD_DISPLAY_MS,
+          [`activity/unsold_${now}`]: makeActivityEntry(
+            'unsold',
+            `UNSOLD: ${player.name} (${player.role}) queued for Re-Auction`
+          ),
+        });
+
+        clearTimeout(this.autoAdvanceTimer);
+        this.autoAdvanceTimer = setTimeout(() => this.advanceToNextPlayer(), UNSOLD_DISPLAY_MS);
+      }
     } catch (err) {
-      console.error('handleSold transaction error (watchdog will retry):', err);
+      console.error('handleSold failed (will retry):', err);
+      this.showBidError(`Finalization error: ${err.message || 'retrying...'}`);
+      await set(lockRef, null).catch(() => {});
     } finally {
       this.finalizeInFlight = false;
       this.setState({ isProcessingSold: false });
-    }
-
-    if (outcomeResult?.committed && outcomeResult?.celebration) {
-      this.setState({
-        soldCelebration: outcomeResult.outcome === 'SOLD' ? outcomeResult.celebration : null,
-        unsoldCelebration: outcomeResult.outcome === 'UNSOLD' ? outcomeResult.celebration : null,
-      });
     }
   };
 
@@ -1449,11 +1760,11 @@ class AuctionDashboard extends Component {
           </div>
         )}
 
-        {/* Smooth Broadcast Bottom Ticker */}
+        {/* Smooth Broadcast Bottom Ticker (capped at latest 15 sales for smooth 60fps performance) */}
         {soldTimeline.length > 0 && createPortal(
           <div className="sold-ticker-bar">
             <div className="sold-ticker-track">
-              {[...soldTimeline, ...soldTimeline].map((entry, i) => (
+              {[...soldTimeline.slice(0, 15), ...soldTimeline.slice(0, 15)].map((entry, i) => (
                 <span key={i} className="sold-ticker-item">
                   <strong className="text-primary">{entry.name}</strong> ·{' '}
                   <span className="text-success">{entry.teamName}</span> ·{' '}

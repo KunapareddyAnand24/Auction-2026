@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ref, onValue, push, remove, update, serverTimestamp } from 'firebase/database';
+import { ref, onValue, push, remove, update, serverTimestamp, query, limitToLast } from 'firebase/database';
 import { db } from '../firebase';
 import { toArray } from '../utils/auctionHelpers';
 
@@ -34,7 +34,7 @@ export default function LiveChatPanel({
 
   useEffect(() => {
     if (!db || !roomCode) return;
-    const chatRef = ref(db, `rooms/${roomCode}/chat`);
+    const chatRef = query(ref(db, `rooms/${roomCode}/chat`), limitToLast(60));
     const mutedRef = ref(db, `rooms/${roomCode}/mutedUsers`);
     const reportsRef = ref(db, `rooms/${roomCode}/chatReports`);
 

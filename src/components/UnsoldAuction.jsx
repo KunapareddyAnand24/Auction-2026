@@ -1,5 +1,5 @@
 import React, { Component } from 'react';
-import { ref, onValue, update, runTransaction, set, onDisconnect, push } from 'firebase/database';
+import { ref, onValue, update, runTransaction, set, onDisconnect, push, get, query, limitToLast } from 'firebase/database';
 import { db } from '../firebase';
 import playersData from '../data/playersData';
 import { deduplicatePlayers, round2 } from '../utils/fantasyScoring';
@@ -60,6 +60,9 @@ class UnsoldAuction extends Component {
     this.connListener = null;
     this.presenceListener = null;
     this.resultTimeout = null;
+    this.subListeners = [];
+    this.playersPoolCache = null;
+    this.liveSnapshot = {};
     this.roomRef = db && props.roomCode ? ref(db, `rooms/${props.roomCode}`) : null;
   }
 
@@ -75,10 +78,13 @@ class UnsoldAuction extends Component {
   componentWillUnmount() {
     clearInterval(this.timerInterval);
     clearTimeout(this.resultTimeout);
+    clearTimeout(this.flushTimer);
     if (this.roomListener) this.roomListener();
     if (this.offsetListener) this.offsetListener();
     if (this.connListener) this.connListener();
     if (this.presenceListener) this.presenceListener();
+    this.subListeners.forEach((unsub) => { if (typeof unsub === 'function') unsub(); });
+    this.subListeners = [];
   }
 
   listenToServerOffset = () => {
@@ -114,17 +120,53 @@ class UnsoldAuction extends Component {
 
   listenToRoom = () => {
     if (!this.roomRef) return;
-    this.roomListener = onValue(this.roomRef, (snapshot) => {
-      const data = snapshot.val();
-      if (data) this.setState({ roomData: data });
+    const code = this.props.roomCode;
+
+    // Fetch static playersPool once instead of downloading 110KB on every bid/chat event
+    get(ref(db, `rooms/${code}/playersPool`))
+      .then((snap) => {
+        if (snap.exists()) {
+          this.playersPoolCache = snap.val();
+          this.flushSnapshot({});
+        }
+      })
+      .catch(() => {});
+
+    this.flushTimer = null;
+    this.flushSnapshot = (patch) => {
+      Object.assign(this.liveSnapshot, patch);
+      if (this.flushTimer) return;
+      this.flushTimer = setTimeout(() => {
+        this.flushTimer = null;
+        this.setState({
+          roomData: {
+            ...this.liveSnapshot,
+            playersPool: this.playersPoolCache || playersData,
+          },
+        });
+      }, 40);
+    };
+
+    ['teams', 'unsoldPlayers', 'unsoldAuction', 'config', 'hostUid'].forEach((field) => {
+      this.subListeners.push(
+        onValue(ref(db, `rooms/${code}/${field}`), (snap) => {
+          this.flushSnapshot({ [field]: snap.val() });
+        })
+      );
     });
-    this.presenceListener = onValue(ref(db, `rooms/${this.props.roomCode}/presence`), (snap) => {
+    this.subListeners.push(
+      onValue(query(ref(db, `rooms/${code}/activity`), limitToLast(30)), (snap) => {
+        this.flushSnapshot({ activity: snap.val() || {} });
+      })
+    );
+
+    this.presenceListener = onValue(ref(db, `rooms/${code}/presence`), (snap) => {
       this.setState({ onlinePresence: toArray(snap.val()) });
     });
   };
 
   getMasterPool = () => {
-    const pool = this.state.roomData?.playersPool;
+    const pool = this.playersPoolCache || this.state.roomData?.playersPool;
     return deduplicatePlayers(pool && pool.length > 0 ? pool : playersData);
   };
 

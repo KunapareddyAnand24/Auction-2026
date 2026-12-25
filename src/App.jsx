@@ -507,34 +507,41 @@ class App extends Component {
   listenToRoom = (code) => {
     if (!db) return;
     if (this.roomListener) this.roomListener();
-    const roomRef = ref(db, `rooms/${code}`);
-    this.roomListener = onValue(roomRef, (snapshot) => {
-      const data = snapshot.val();
-      if (data) {
-        this.setState({ teams: data.teams || [] });
-        
-        // Use playersPool from room data if it exists (randomized at room creation)
-        if (data.playersPool) {
-          this.setState({ players: data.playersPool });
-        } else if (data.maxPlayers) {
-          // Fallback for legacy rooms
-          this.setState({ players: playersData.slice(0, data.maxPlayers) });
-        }
 
-        // Auto-navigate based on room status (only advance when auction starts)
-        if (data.status === 'active') {
-          if (this.state.view === 'room' || this.state.view === 'rules') {
-            this.setState({ view: 'auction' });
-          }
-        } else if (data.status === 'unsoldAuction') {
-          if (this.state.view === 'auction' || this.state.view === 'room') {
-            this.setState({ view: 'unsoldAuction' });
-          }
-        } else if (data.status === 'selection' || data.status === 'finished') {
-          if (this.state.view === 'unsoldAuction' || this.state.view === 'auction' || this.state.view === 'selection') {
-            this.setState({ view: 'results' });
-            this.clearSession();
-          }
+    // Fetch static playersPool & initial teams once (avoids re-downloading 110KB+ on every bid/chat/presence event)
+    get(ref(db, `rooms/${code}/playersPool`))
+      .then((snap) => {
+        if (snap.exists()) {
+          this.setState({ players: snap.val() });
+        }
+      })
+      .catch(() => {});
+
+    get(ref(db, `rooms/${code}/teams`))
+      .then((snap) => {
+        if (snap.exists()) {
+          this.setState({ teams: snap.val() || [] });
+        }
+      })
+      .catch(() => {});
+
+    // Lightweight listener on status string only (~15 bytes) for phase navigation
+    const statusRef = ref(db, `rooms/${code}/status`);
+    this.roomListener = onValue(statusRef, (snapshot) => {
+      const status = snapshot.val();
+      if (!status) return;
+      if (status === 'active') {
+        if (this.state.view === 'room' || this.state.view === 'rules') {
+          this.setState({ view: 'auction' });
+        }
+      } else if (status === 'unsoldAuction') {
+        if (this.state.view === 'auction' || this.state.view === 'room') {
+          this.setState({ view: 'unsoldAuction' });
+        }
+      } else if (status === 'selection' || status === 'finished') {
+        if (this.state.view === 'unsoldAuction' || this.state.view === 'auction' || this.state.view === 'selection') {
+          this.setState({ view: 'results' });
+          this.clearSession();
         }
       }
     });
