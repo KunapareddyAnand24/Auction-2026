@@ -1,5 +1,5 @@
 import React, { Component } from 'react';
-import { ref, onValue, update, runTransaction } from 'firebase/database';
+import { ref, onValue, update, runTransaction, set, onDisconnect, push } from 'firebase/database';
 import { db } from '../firebase';
 import playersData from '../data/playersData';
 import {
@@ -8,10 +8,21 @@ import {
   deduplicatePlayers,
   round2,
 } from '../utils/fantasyScoring';
+import {
+  ROUND_TIMER_SEC,
+  QUICK_BID_INCREMENTS,
+  formatINR,
+  generateBidNonce,
+  getPresenceSessionId,
+  isAuthorizedTeamBidder,
+  makeActivityEntry,
+  toArray,
+} from '../utils/auctionHelpers';
 import { exportTeamExcel, exportAllTeamsExcel } from '../utils/excelExport';
-
-const BID_INCREMENT = 0.25;
-const ROUND_TIMER_SEC = 20;
+import TeamOwnerDashboard from './TeamOwnerDashboard';
+import AuctionStatsPanel from './AuctionStatsPanel';
+import PlayerExplorer from './PlayerExplorer';
+import LiveChatPanel from './LiveChatPanel';
 
 class UnsoldAuction extends Component {
   constructor(props) {
@@ -24,6 +35,7 @@ class UnsoldAuction extends Component {
         currentBid: 0,
         highestBidderId: null,
         highestBidderName: null,
+        highestBidderOwner: null,
         status: 'waiting', // 'waiting' | 'active' | 'paused'
         endTime: null,
         bidHistory: [],
@@ -31,14 +43,23 @@ class UnsoldAuction extends Component {
       },
       localTimer: ROUND_TIMER_SEC,
       serverTimeOffset: 0,
+      isConnected: true,
+      onlinePresence: [],
+      activeTab: 'reauction', // 'reauction' | 'squads' | 'stats' | 'players'
+      chatOpen: false,
       roleFilter: 'All',
+      franchiseFilter: 'All',
+      countryFilter: 'All',
       searchQuery: '',
       statusMessage: null,
       isProcessingResult: false,
+      showConfirmFinal: false,
     };
     this.timerInterval = null;
     this.roomListener = null;
     this.offsetListener = null;
+    this.connListener = null;
+    this.presenceListener = null;
     this.resultTimeout = null;
     this.roomRef = db && props.roomCode ? ref(db, `rooms/${props.roomCode}`) : null;
   }
@@ -47,6 +68,7 @@ class UnsoldAuction extends Component {
     if (this.roomRef) {
       this.listenToRoom();
       this.listenToServerOffset();
+      this.listenToConnection();
     }
     this.startLocalTimer();
   }
@@ -56,13 +78,38 @@ class UnsoldAuction extends Component {
     clearTimeout(this.resultTimeout);
     if (this.roomListener) this.roomListener();
     if (this.offsetListener) this.offsetListener();
+    if (this.connListener) this.connListener();
+    if (this.presenceListener) this.presenceListener();
   }
 
   listenToServerOffset = () => {
     if (!db) return;
-    const offsetRef = ref(db, '.info/serverTimeOffset');
-    this.offsetListener = onValue(offsetRef, (snap) => {
+    this.offsetListener = onValue(ref(db, '.info/serverTimeOffset'), (snap) => {
       this.setState({ serverTimeOffset: snap.val() || 0 });
+    });
+  };
+
+  listenToConnection = () => {
+    if (!db || !this.props.roomCode) return;
+    this.connListener = onValue(ref(db, '.info/connected'), (snap) => {
+      const connected = snap.val() === true;
+      this.setState({ isConnected: connected });
+      if (connected) {
+        const sessionId = getPresenceSessionId();
+        const myTeam = this.getTeams().find((t) => String(t.id) === String(this.props.myTeamId));
+        const pRef = ref(db, `rooms/${this.props.roomCode}/presence/${sessionId}`);
+        onDisconnect(pRef).remove();
+        set(pRef, {
+          sessionId,
+          uid: this.props.userUid || null,
+          name: this.props.userName || myTeam?.ownerName || 'Viewer',
+          teamId: this.props.isSpectator ? null : (this.props.myTeamId || null),
+          teamName: this.props.isSpectator ? 'Spectator' : (myTeam?.name || 'Host'),
+          isHost: !!this.props.isHost,
+          isSpectator: !!this.props.isSpectator,
+          onlineAt: Date.now(),
+        });
+      }
     });
   };
 
@@ -70,9 +117,10 @@ class UnsoldAuction extends Component {
     if (!this.roomRef) return;
     this.roomListener = onValue(this.roomRef, (snapshot) => {
       const data = snapshot.val();
-      if (data) {
-        this.setState({ roomData: data });
-      }
+      if (data) this.setState({ roomData: data });
+    });
+    this.presenceListener = onValue(ref(db, `rooms/${this.props.roomCode}/presence`), (snap) => {
+      this.setState({ onlinePresence: toArray(snap.val()) });
     });
   };
 
@@ -83,9 +131,9 @@ class UnsoldAuction extends Component {
 
   getTeams = () => {
     if (this.props.roomCode && this.state.roomData) {
-      return this.state.roomData.teams || [];
+      return toArray(this.state.roomData.teams);
     }
-    return this.state.localTeams || this.props.teams || [];
+    return toArray(this.state.localTeams || this.props.teams);
   };
 
   getUnsoldState = () => {
@@ -96,10 +144,12 @@ class UnsoldAuction extends Component {
         currentBid: Number(ua.currentBid) || 0,
         highestBidderId: ua.highestBidderId || null,
         highestBidderName: ua.highestBidderName || null,
+        highestBidderOwner: ua.highestBidderOwner || null,
         status: ua.status || 'waiting',
         endTime: ua.endTime || null,
-        bidHistory: ua.bidHistory ? Object.values(ua.bidHistory).sort((a, b) => b.ts - a.ts) : [],
-        skippedIds: Array.isArray(ua.skippedIds) ? ua.skippedIds : (ua.skippedIds ? Object.values(ua.skippedIds) : []),
+        pausedRemaining: ua.pausedRemaining,
+        bidHistory: ua.bidHistory ? toArray(ua.bidHistory).sort((a, b) => (b.ts || 0) - (a.ts || 0)) : [],
+        skippedIds: toArray(ua.skippedIds),
       };
     }
     return this.state.localUnsoldState;
@@ -109,7 +159,7 @@ class UnsoldAuction extends Component {
     const ids = new Set();
     const names = new Set();
     for (const t of teams) {
-      for (const p of (t.players || [])) {
+      for (const p of toArray(t.players)) {
         if (p.id !== undefined && p.id !== null) ids.add(String(p.id));
         if (p.name) names.add(String(p.name).trim().toLowerCase());
       }
@@ -131,7 +181,7 @@ class UnsoldAuction extends Component {
   };
 
   isTeamEligible = (team, minPrice = 0.25) => {
-    const squadSize = (team.players || []).length;
+    const squadSize = toArray(team.players).length;
     const purse = Number(team.purse) || 0;
     return squadSize < MAX_SQUAD_SIZE && purse >= minPrice;
   };
@@ -141,21 +191,23 @@ class UnsoldAuction extends Component {
       const ua = this.getUnsoldState();
       if (ua.status === 'active' && ua.endTime) {
         const now = Date.now() + this.state.serverTimeOffset;
-        const remaining = Math.max(0, Math.round((ua.endTime - now) / 1000));
-        this.setState({ localTimer: remaining });
+        const remaining = Math.max(0, Math.ceil((ua.endTime - now) / 1000));
+        this.setState({ localTimer: Math.min(ROUND_TIMER_SEC, remaining) });
 
         const canFinalize = !this.props.roomCode || this.props.isHost;
         if (remaining === 0 && canFinalize && !this.state.isProcessingResult) {
           this.setState({ isProcessingResult: true }, () => {
-            this.resultTimeout = setTimeout(() => this.finalizeCurrentPlayer(), 800);
+            this.resultTimeout = setTimeout(() => this.finalizeCurrentPlayer(false), 600);
           });
         }
+      } else if (ua.status === 'paused' && typeof ua.pausedRemaining === 'number') {
+        this.setState({ localTimer: ua.pausedRemaining });
       } else if (ua.status !== 'active') {
         if (this.state.localTimer !== ROUND_TIMER_SEC && ua.status === 'waiting') {
           this.setState({ localTimer: ROUND_TIMER_SEC });
         }
       }
-    }, 500);
+    }, 250);
   };
 
   showToast = (text, type = 'info') => {
@@ -167,24 +219,40 @@ class UnsoldAuction extends Component {
     }, 3500);
   };
 
+  logActivity = async (type, message) => {
+    if (!db || !this.props.roomCode) return;
+    try {
+      await push(ref(db, `rooms/${this.props.roomCode}/activity`), makeActivityEntry(type, message));
+    } catch {
+      // ignore
+    }
+  };
+
   handleSelectPlayer = async (player) => {
+    if (this.props.isSpectator) {
+      this.showToast('Spectators cannot nominate players.', 'error');
+      return;
+    }
     const teams = this.getTeams();
     const myTeam = teams.find((t) => String(t.id) === String(this.props.myTeamId));
-    const canNominate = this.props.isHost || !this.props.roomCode || (myTeam && this.isTeamEligible(myTeam, player.basePrice || 0.25));
+    const canNominate =
+      this.props.isHost ||
+      !this.props.roomCode ||
+      (myTeam && this.isTeamEligible(myTeam, player.basePrice || 0.25));
     if (!canNominate) {
-      this.showToast('Only eligible teams or the host can select an unsold player.', 'error');
+      this.showToast('Only eligible teams with available slots and purse can nominate.', 'error');
       return;
     }
 
     const { ids, names } = this.getSoldPlayerIds(teams);
     if (ids.has(String(player.id)) || names.has(String(player.name).trim().toLowerCase())) {
-      this.showToast(`${player.name} has already been sold and cannot be re-auctioned.`, 'error');
+      this.showToast(`${player.name} is already sold and cannot be nominated again.`, 'error');
       return;
     }
 
     const ua = this.getUnsoldState();
     if (ua.status === 'active') {
-      this.showToast('Finish the current player bidding round first.', 'error');
+      this.showToast('Complete the current bidding round first.', 'error');
       return;
     }
 
@@ -195,10 +263,11 @@ class UnsoldAuction extends Component {
     if (this.roomRef) {
       await runTransaction(this.roomRef, (current) => {
         if (!current) return current;
-        const currentTeams = current.teams || [];
-        const alreadySold = currentTeams.some((t) =>
-          (t.players || []).some(
-            (p) => String(p.id) === String(player.id) || String(p.name).trim().toLowerCase() === player.name.trim().toLowerCase()
+        const alreadySold = toArray(current.teams).some((t) =>
+          toArray(t.players).some(
+            (p) =>
+              String(p.id) === String(player.id) ||
+              String(p.name || '').trim().toLowerCase() === player.name.trim().toLowerCase()
           )
         );
         if (alreadySold) return;
@@ -211,10 +280,17 @@ class UnsoldAuction extends Component {
           currentBid: basePrice,
           highestBidderId: null,
           highestBidderName: null,
+          highestBidderOwner: null,
           status: 'active',
           endTime,
+          pausedRemaining: null,
           bidHistory: null,
         };
+        if (!current.activity) current.activity = {};
+        current.activity[`nom_${now}`] = makeActivityEntry(
+          'system',
+          `${player.name} nominated for Unsold Re-Auction by ${myTeam?.name || this.props.userName || 'Admin'} at ${formatINR(basePrice)}`
+        );
         return current;
       });
     } else {
@@ -225,6 +301,7 @@ class UnsoldAuction extends Component {
           currentBid: basePrice,
           highestBidderId: null,
           highestBidderName: null,
+          highestBidderOwner: null,
           status: 'active',
           endTime,
           bidHistory: [],
@@ -234,10 +311,15 @@ class UnsoldAuction extends Component {
       });
     }
 
-    this.showToast(`${player.name} entered Unsold Re-Auction at ₹${basePrice.toFixed(2)} Cr!`, 'success');
+    this.setState({ activeTab: 'reauction' });
+    this.showToast(`${player.name} entered Unsold Re-Auction at ${formatINR(basePrice)}!`, 'success');
   };
 
-  handleBid = async (team) => {
+  handleBid = async (team, incrementCr = 0.25) => {
+    if (this.props.isSpectator) {
+      this.showToast('Spectators cannot bid.', 'error');
+      return;
+    }
     const ua = this.getUnsoldState();
     if (ua.status !== 'active' || !ua.activePlayerId) return;
 
@@ -246,15 +328,18 @@ class UnsoldAuction extends Component {
     if (!player) return;
 
     const basePrice = round2(player.basePrice || 0.25);
-    const nextBid = ua.highestBidderId ? round2(ua.currentBid + BID_INCREMENT) : round2(ua.currentBid || basePrice);
+    const nextBid = ua.highestBidderId
+      ? round2(ua.currentBid + incrementCr)
+      : round2(incrementCr <= 0.25 ? basePrice : basePrice + incrementCr - 0.25);
 
     if (String(ua.highestBidderId) === String(team.id)) return;
     if (!this.isTeamEligible(team, nextBid)) {
-      this.showToast('Your team is ineligible (squad full or insufficient purse).', 'error');
+      this.showToast('Ineligible to bid (squad full or insufficient purse).', 'error');
       return;
     }
 
     const bidTime = Date.now() + this.state.serverTimeOffset;
+    const bidNonce = generateBidNonce(team.id);
 
     if (this.roomRef) {
       let rejectedReason = null;
@@ -265,18 +350,26 @@ class UnsoldAuction extends Component {
           rejectedReason = 'Bidding round is no longer active.';
           return;
         }
-        const curTeam = (current.teams || []).find((t) => String(t.id) === String(team.id));
+        const nonces = current.lastBidNonces || {};
+        if (nonces[bidNonce]) return;
+
+        const curTeam = toArray(current.teams).find((t) => String(t.id) === String(team.id));
         if (!curTeam) {
           rejectedReason = 'Team not found.';
           return;
         }
-        if ((curTeam.players || []).length >= MAX_SQUAD_SIZE) {
+        if (!isAuthorizedTeamBidder(curTeam, this.props.userUid, this.props.isSpectator)) {
+          rejectedReason = 'Unauthorized bidder for this team.';
+          return;
+        }
+        if (toArray(curTeam.players).length >= MAX_SQUAD_SIZE) {
           rejectedReason = 'Maximum squad size reached.';
           return;
         }
         const serverNextBid = curUa.highestBidderId
-          ? round2(Number(curUa.currentBid) + BID_INCREMENT)
-          : round2(Number(curUa.currentBid) || basePrice);
+          ? round2(Number(curUa.currentBid) + incrementCr)
+          : round2(incrementCr <= 0.25 ? basePrice : basePrice + incrementCr - 0.25);
+
         if (Number(curTeam.purse) < serverNextBid) {
           rejectedReason = 'Insufficient remaining purse.';
           return;
@@ -286,22 +379,45 @@ class UnsoldAuction extends Component {
           return;
         }
 
-        const remSec = Math.max(0, Math.floor(((curUa.endTime || bidTime) - bidTime) / 1000));
-        const newEndTime = remSec <= 5 ? bidTime + (remSec + 5) * 1000 : curUa.endTime;
+        // Reset 15-second countdown on every valid bid
+        const newEndTime = bidTime + ROUND_TIMER_SEC * 1000;
+        const bidKey = `rbid_${bidTime}_${curTeam.id}`;
+        const bidRecord = {
+          teamId: curTeam.id,
+          teamName: curTeam.name,
+          ownerName: curTeam.ownerName || curTeam.name,
+          amount: serverNextBid,
+          increment: incrementCr,
+          ts: bidTime,
+          time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+          round: 'unsold',
+          nonce: bidNonce,
+        };
 
         curUa.currentBid = serverNextBid;
-        curUa.highestBidderId = team.id;
-        curUa.highestBidderName = team.name;
+        curUa.highestBidderId = curTeam.id;
+        curUa.highestBidderName = curTeam.name;
+        curUa.highestBidderOwner = curTeam.ownerName || curTeam.name;
         curUa.endTime = newEndTime;
         if (!curUa.bidHistory) curUa.bidHistory = {};
-        curUa.bidHistory[`bid_${bidTime}`] = {
-          teamId: team.id,
-          teamName: team.name,
-          amount: serverNextBid,
-          ts: bidTime,
-          time: new Date().toLocaleTimeString(),
-        };
+        curUa.bidHistory[bidKey] = bidRecord;
         current.unsoldAuction = curUa;
+
+        if (!current.playerBidHistory) current.playerBidHistory = {};
+        const pKey = String(player.id);
+        if (!current.playerBidHistory[pKey]) current.playerBidHistory[pKey] = {};
+        current.playerBidHistory[pKey][bidKey] = bidRecord;
+
+        const trimmed = {};
+        Object.keys(nonces).slice(-25).forEach((k) => { trimmed[k] = true; });
+        trimmed[bidNonce] = true;
+        current.lastBidNonces = trimmed;
+
+        if (!current.activity) current.activity = {};
+        current.activity[bidKey] = makeActivityEntry(
+          'bid',
+          `[Re-Auction] ${curTeam.name} bid ${formatINR(serverNextBid)} on ${player.name}`
+        );
         return current;
       });
 
@@ -309,11 +425,10 @@ class UnsoldAuction extends Component {
         this.showToast(rejectedReason, 'error');
       }
     } else {
-      const remSec = Math.max(0, Math.floor(((ua.endTime || bidTime) - bidTime) / 1000));
-      const newEndTime = remSec <= 5 ? bidTime + (remSec + 5) * 1000 : ua.endTime;
       const entry = {
         teamId: team.id,
         teamName: team.name,
+        ownerName: team.ownerName || team.name,
         amount: nextBid,
         ts: bidTime,
         time: new Date().toLocaleTimeString(),
@@ -324,7 +439,8 @@ class UnsoldAuction extends Component {
           currentBid: nextBid,
           highestBidderId: team.id,
           highestBidderName: team.name,
-          endTime: newEndTime,
+          highestBidderOwner: team.ownerName || team.name,
+          endTime: bidTime + ROUND_TIMER_SEC * 1000,
           bidHistory: [entry, ...prev.localUnsoldState.bidHistory],
         },
       }));
@@ -339,9 +455,10 @@ class UnsoldAuction extends Component {
         'unsoldAuction/status': 'paused',
         'unsoldAuction/pausedRemaining': this.state.localTimer,
       });
+      await this.logActivity('pause', 'Re-Auction paused by Admin');
     } else {
       this.setState((prev) => ({
-        localUnsoldState: { ...prev.localUnsoldState, status: 'paused' },
+        localUnsoldState: { ...prev.localUnsoldState, status: 'paused', pausedRemaining: prev.localTimer },
       }));
     }
   };
@@ -350,14 +467,16 @@ class UnsoldAuction extends Component {
     const ua = this.getUnsoldState();
     if (ua.status !== 'paused') return;
     const now = Date.now() + this.state.serverTimeOffset;
-    const remaining = Math.max(5, this.state.localTimer || 10);
+    const remaining = Math.max(3, ua.pausedRemaining ?? this.state.localTimer ?? ROUND_TIMER_SEC);
     const newEndTime = now + remaining * 1000;
 
     if (this.roomRef) {
       await update(this.roomRef, {
         'unsoldAuction/status': 'active',
         'unsoldAuction/endTime': newEndTime,
+        'unsoldAuction/pausedRemaining': null,
       });
+      await this.logActivity('resume', `Re-Auction resumed (${remaining}s left)`);
     } else {
       this.setState((prev) => ({
         localUnsoldState: { ...prev.localUnsoldState, status: 'active', endTime: newEndTime },
@@ -388,22 +507,24 @@ class UnsoldAuction extends Component {
         const curUa = current.unsoldAuction;
         if (String(curUa.activePlayerId) !== String(player.id)) return current;
 
-        const teams = current.teams || [];
+        const teams = toArray(current.teams);
         const alreadySold = teams.some((t) =>
-          (t.players || []).some((p) => String(p.id) === String(player.id))
+          toArray(t.players).some(
+            (p) =>
+              String(p.id) === String(player.id) ||
+              String(p.name || '').trim().toLowerCase() === String(player.name || '').trim().toLowerCase()
+          )
         );
 
         const winnerId = forceUnsold ? null : curUa.highestBidderId;
         const winningPrice = round2(curUa.currentBid || player.basePrice || 0.25);
 
         if (winnerId && !alreadySold) {
-          const updatedTeams = teams.map((t) => {
+          current.teams = teams.map((t) => {
             if (String(t.id) === String(winnerId)) {
-              const existing = t.players || [];
-              if (existing.length >= MAX_SQUAD_SIZE || Number(t.purse) < winningPrice) {
-                return t;
-              }
-              messageText = `${player.name} RE-AUCTIONED to ${t.name} for ₹${winningPrice.toFixed(2)} Cr!`;
+              const existing = toArray(t.players);
+              if (existing.length >= MAX_SQUAD_SIZE || Number(t.purse) < winningPrice) return t;
+              messageText = `${player.name} RE-AUCTIONED to ${t.name} for ${formatINR(winningPrice)}!`;
               messageType = 'success';
               return {
                 ...t,
@@ -414,6 +535,7 @@ class UnsoldAuction extends Component {
                     ...player,
                     soldPrice: winningPrice,
                     soldTo: t.name,
+                    soldAt: Date.now(),
                     status: 'Re-Auctioned',
                     auctionStatus: 'Re-Auctioned',
                     auctionRound: 'unsold',
@@ -423,21 +545,21 @@ class UnsoldAuction extends Component {
             }
             return t;
           });
-          current.teams = updatedTeams;
-          // Remove from legacy unsoldPlayers list if present
-          if (Array.isArray(current.unsoldPlayers)) {
-            current.unsoldPlayers = current.unsoldPlayers.filter(
+          if (current.unsoldPlayers) {
+            current.unsoldPlayers = toArray(current.unsoldPlayers).filter(
               (p) => String(p.id) !== String(player.id) && p.name !== player.name
             );
           }
+          if (!current.activity) current.activity = {};
+          current.activity[`rsold_${Date.now()}`] = makeActivityEntry('sold', messageText || `${player.name} re-auctioned`);
         } else {
-          const skipped = Array.isArray(curUa.skippedIds)
-            ? [...curUa.skippedIds]
-            : (curUa.skippedIds ? Object.values(curUa.skippedIds) : []);
+          const skipped = toArray(curUa.skippedIds);
           if (!skipped.includes(player.id)) skipped.push(player.id);
           curUa.skippedIds = skipped;
           messageText = `${player.name} remained UNSOLD in the final round.`;
           messageType = 'info';
+          if (!current.activity) current.activity = {};
+          current.activity[`run_${Date.now()}`] = makeActivityEntry('unsold', messageText);
         }
 
         curUa.activePlayerId = null;
@@ -445,8 +567,10 @@ class UnsoldAuction extends Component {
         curUa.currentBid = 0;
         curUa.highestBidderId = null;
         curUa.highestBidderName = null;
+        curUa.highestBidderOwner = null;
         curUa.status = 'waiting';
         curUa.endTime = null;
+        curUa.pausedRemaining = null;
         curUa.bidHistory = null;
         current.unsoldAuction = curUa;
         return current;
@@ -458,14 +582,14 @@ class UnsoldAuction extends Component {
       const winnerId = forceUnsold ? null : ua.highestBidderId;
       const winningPrice = round2(ua.currentBid || player.basePrice || 0.25);
       let updatedTeams = [...this.getTeams()];
-      let skippedIds = [...ua.skippedIds];
+      const skippedIds = [...ua.skippedIds];
 
       if (winnerId) {
         updatedTeams = updatedTeams.map((t) => {
           if (String(t.id) === String(winnerId)) {
-            const existing = t.players || [];
+            const existing = toArray(t.players);
             if (existing.length < MAX_SQUAD_SIZE && Number(t.purse) >= winningPrice) {
-              this.showToast(`${player.name} RE-AUCTIONED to ${t.name} for ₹${winningPrice.toFixed(2)} Cr!`, 'success');
+              this.showToast(`${player.name} RE-AUCTIONED to ${t.name} for ${formatINR(winningPrice)}!`, 'success');
               return {
                 ...t,
                 purse: round2(Number(t.purse) - winningPrice),
@@ -475,6 +599,7 @@ class UnsoldAuction extends Component {
                     ...player,
                     soldPrice: winningPrice,
                     soldTo: t.name,
+                    soldAt: Date.now(),
                     status: 'Re-Auctioned',
                     auctionStatus: 'Re-Auctioned',
                     auctionRound: 'unsold',
@@ -498,6 +623,7 @@ class UnsoldAuction extends Component {
           currentBid: 0,
           highestBidderId: null,
           highestBidderName: null,
+          highestBidderOwner: null,
           status: 'waiting',
           endTime: null,
           bidHistory: [],
@@ -509,20 +635,18 @@ class UnsoldAuction extends Component {
     }
   };
 
-  handleEndUnsoldRound = async () => {
-    const confirmEnd = window.confirm(
-      'End the Unsold Players Auction now and calculate final Fantasy Scores & Leaderboard?'
-    );
-    if (!confirmEnd) return;
-
+  handleConfirmFinalSquads = async () => {
+    this.setState({ showConfirmFinal: false });
     const teams = this.getTeams();
     if (this.roomRef) {
       await update(this.roomRef, {
         status: 'finished',
+        squadsConfirmedAt: new Date().toISOString(),
         'unsoldAuction/status': 'ended',
         'unsoldAuction/endedAt': new Date().toISOString(),
         teams,
       });
+      await this.logActivity('system', 'Final squads confirmed! Calculating Fantasy Scores & Leaderboard.');
     } else if (this.props.setTeams) {
       this.props.setTeams(teams);
     }
@@ -539,30 +663,57 @@ class UnsoldAuction extends Component {
       ? masterPool.find((p) => String(p.id) === String(ua.activePlayerId))
       : null;
 
-    const { roleFilter, searchQuery, localTimer, statusMessage } = this.state;
+    const {
+      roleFilter,
+      franchiseFilter,
+      countryFilter,
+      searchQuery,
+      localTimer,
+      statusMessage,
+      activeTab,
+      isConnected,
+      onlinePresence,
+      chatOpen,
+      showConfirmFinal,
+    } = this.state;
+
+    const franchises = ['All', ...Array.from(new Set(unsoldPlayers.map((p) => p.iplTeam).filter(Boolean))).sort()];
+    const countries = ['All', 'Indian', 'Overseas', ...Array.from(new Set(unsoldPlayers.map((p) => p.country).filter(Boolean))).sort()];
+
     const filteredUnsold = unsoldPlayers.filter((p) => {
-      const matchesRole = roleFilter === 'All' || p.role === roleFilter;
+      if (roleFilter !== 'All' && p.role !== roleFilter) return false;
+      if (franchiseFilter !== 'All' && p.iplTeam !== franchiseFilter) return false;
+      if (countryFilter === 'Indian' && (p.isOverseas || p.country !== 'India')) return false;
+      if (countryFilter === 'Overseas' && !p.isOverseas && p.country === 'India') return false;
+      if (countryFilter !== 'All' && countryFilter !== 'Indian' && countryFilter !== 'Overseas' && p.country !== countryFilter) return false;
       const q = searchQuery.trim().toLowerCase();
-      const matchesQuery = !q ||
-        p.name.toLowerCase().includes(q) ||
-        (p.iplTeam || '').toLowerCase().includes(q) ||
-        (p.country || '').toLowerCase().includes(q);
-      return matchesRole && matchesQuery;
+      if (q) {
+        return (
+          p.name.toLowerCase().includes(q) ||
+          (p.iplTeam || '').toLowerCase().includes(q) ||
+          (p.country || '').toLowerCase().includes(q)
+        );
+      }
+      return true;
     });
 
     const eligibleTeams = teams.filter((t) => this.isTeamEligible(t, 0.25));
-    const isMyTeamEligible = myTeam ? this.isTeamEligible(myTeam, activePlayer ? (ua.highestBidderId ? round2(ua.currentBid + BID_INCREMENT) : round2(ua.currentBid || activePlayer.basePrice || 0.25)) : 0.25) : false;
     const isMyTeamLeading = myTeam && String(ua.highestBidderId) === String(myTeam.id);
-    const nextBidAmount = activePlayer
-      ? (ua.highestBidderId ? round2(ua.currentBid + BID_INCREMENT) : round2(ua.currentBid || activePlayer.basePrice || 0.25))
-      : 0;
+    const isHostOrSolo = this.props.isHost || !this.props.roomCode;
+    const isSpectator = !!this.props.isSpectator;
+    const currentBidVal = round2(ua.currentBid || activePlayer?.basePrice || 0.25);
 
     return (
       <div className="container animate-fade-in" style={{ maxWidth: '1320px', paddingBottom: '4rem' }}>
-        {/* Toast notification */}
+        {!isConnected && (
+          <div className="connection-banner connection-banner--offline">
+            ⟳ Connection lost — reconnecting and restoring unsold auction state...
+          </div>
+        )}
+
         {statusMessage && (
           <div
-            className="glass p-4 mb-4 text-center font-bold"
+            className="glass p-3 mb-4 text-center font-bold text-sm"
             style={{
               borderColor: statusMessage.type === 'error' ? '#ff4d4d' : statusMessage.type === 'success' ? '#00d084' : '#d4af37',
               color: statusMessage.type === 'error' ? '#ff4d4d' : statusMessage.type === 'success' ? '#00d084' : '#d4af37',
@@ -573,286 +724,418 @@ class UnsoldAuction extends Component {
         )}
 
         {/* Header */}
-        <div className="glass p-6 mb-6 flex flex-col md:flex-row justify-between items-center gap-4" style={{ borderTop: '3px solid #d4af37' }}>
+        <div className="glass p-6 mb-5 flex flex-col md:flex-row justify-between items-center gap-4" style={{ borderTop: '3px solid #d4af37' }}>
           <div>
-            <div className="text-xs font-bold tracking-widest uppercase text-accent mb-1">
-              FINAL AUCTION ROUND
+            <div className="flex items-center gap-2 flex-wrap mb-1">
+              <span className="text-xs font-bold tracking-widest uppercase text-accent">
+                FINAL AUCTION ROUND · 15s TIMER
+              </span>
+              <span className={`conn-pill ${isConnected ? 'online' : 'offline'}`}>
+                {isConnected ? '● SYNCED' : '○ OFFLINE'}
+              </span>
             </div>
             <h1 className="gradient-text text-3xl md:text-4xl font-black tracking-tight">
-              UNSOLD PLAYERS AUCTION
+              UNSOLD PLAYERS RE-AUCTION
             </h1>
             <p className="text-secondary text-sm mt-1">
-              {unsoldPlayers.length} unsold player{unsoldPlayers.length !== 1 ? 's' : ''} remaining · {eligibleTeams.length} of {teams.length} team{teams.length !== 1 ? 's' : ''} eligible to bid
+              {unsoldPlayers.length} unsold player{unsoldPlayers.length !== 1 ? 's' : ''} remaining · {eligibleTeams.length} of {teams.length} team{teams.length !== 1 ? 's' : ''} eligible
             </p>
           </div>
-          <div className="flex flex-wrap gap-3 justify-center">
+          <div className="flex flex-wrap gap-2 justify-center">
             {myTeam && (
               <button
+                type="button"
                 className="btn btn-outline text-xs py-2 px-4"
                 onClick={() => exportTeamExcel(teams, myTeam.id, { roomCode: this.props.roomCode, startingPurse: STARTING_PURSE_CR })}
               >
-                Download My Excel
+                My Excel
               </button>
             )}
-            {(this.props.isHost || !this.props.roomCode) && (
+            {isHostOrSolo && (
               <>
                 <button
+                  type="button"
                   className="btn btn-outline text-xs py-2 px-4"
-                  onClick={() => exportAllTeamsExcel(teams, this.props.roomCode || 'SOLO', { startingPurse: STARTING_PURSE_CR })}
+                  onClick={() =>
+                    exportAllTeamsExcel(teams, this.props.roomCode || 'SOLO', {
+                      startingPurse: STARTING_PURSE_CR,
+                      playersPool: masterPool,
+                      unsoldPlayers,
+                    })
+                  }
                 >
-                  Download All Teams Excel
+                  All Teams Excel
                 </button>
                 <button
+                  type="button"
                   className="btn btn-primary text-xs py-2 px-5 font-black"
-                  onClick={this.handleEndUnsoldRound}
+                  onClick={() => this.setState({ showConfirmFinal: true })}
                 >
-                  End Unsold Round &amp; View Leaderboard
+                  Confirm Final Squads → Leaderboard
                 </button>
               </>
             )}
           </div>
         </div>
 
-        {/* Team Eligibility Grid */}
-        <div className="mb-8">
-          <h2 className="text-lg font-black text-accent uppercase tracking-widest mb-4">
-            Team Eligibility &amp; Purse Status
-          </h2>
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))' }}>
-            {teams.map((team) => {
-              const squadSize = (team.players || []).length;
-              const purse = round2(team.purse);
-              const slotsLeft = Math.max(0, MAX_SQUAD_SIZE - squadSize);
-              const eligible = this.isTeamEligible(team, 0.25);
-              const isMine = String(team.id) === String(this.props.myTeamId);
-
-              return (
-                <div
-                  key={team.id}
-                  className="glass p-4"
-                  style={{
-                    borderLeft: `4px solid ${eligible ? '#00d084' : '#ff4d4d'}`,
-                    borderColor: isMine ? '#d4af37' : undefined,
-                  }}
-                >
-                  <div className="flex justify-between items-start gap-2 mb-2">
-                    <div>
-                      <div className="font-black text-md text-white">
-                        {team.name} {isMine && <span className="text-xs text-accent">(YOU)</span>}
-                      </div>
-                      <div className="text-xs text-secondary">
-                        Owner: <span className="text-white">{team.ownerName || team.name}</span>
-                      </div>
-                    </div>
-                    <span
-                      className="text-xs font-bold px-2 py-1 rounded uppercase"
-                      style={{
-                        background: eligible ? 'rgba(0,208,132,0.15)' : 'rgba(255,77,77,0.15)',
-                        color: eligible ? '#00d084' : '#ff4d4d',
-                      }}
-                    >
-                      {eligible ? 'Eligible' : squadSize >= MAX_SQUAD_SIZE ? 'Full' : 'Low Purse'}
-                    </span>
-                  </div>
-                  <div className="grid grid-cols-2 gap-2 text-xs mt-3 pt-2" style={{ borderTop: '1px solid rgba(255,255,255,0.08)' }}>
-                    <div>
-                      <div className="text-secondary">Squad Size</div>
-                      <div className="font-bold text-white">{squadSize} / {MAX_SQUAD_SIZE}</div>
-                    </div>
-                    <div>
-                      <div className="text-secondary">Available Slots</div>
-                      <div className="font-bold text-white">{slotsLeft}</div>
-                    </div>
-                    <div className="col-span-2">
-                      <div className="text-secondary">Remaining Purse</div>
-                      <div className="font-black text-lg text-accent">₹{purse.toFixed(2)} Cr</div>
-                    </div>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
+        {/* Workspace Tabs */}
+        <div className="workspace-tabs mb-5">
+          <button
+            type="button"
+            className={`workspace-tab ${activeTab === 'reauction' ? 'active' : ''}`}
+            onClick={() => this.setState({ activeTab: 'reauction' })}
+          >
+            🔄 Unsold Re-Auction ({unsoldPlayers.length})
+          </button>
+          <button
+            type="button"
+            className={`workspace-tab ${activeTab === 'squads' ? 'active' : ''}`}
+            onClick={() => this.setState({ activeTab: 'squads' })}
+          >
+            🛡️ Team Dashboards
+          </button>
+          <button
+            type="button"
+            className={`workspace-tab ${activeTab === 'stats' ? 'active' : ''}`}
+            onClick={() => this.setState({ activeTab: 'stats' })}
+          >
+            📊 Auction Stats
+          </button>
+          <button
+            type="button"
+            className={`workspace-tab ${activeTab === 'players' ? 'active' : ''}`}
+            onClick={() => this.setState({ activeTab: 'players' })}
+          >
+            🔍 Search All Players
+          </button>
         </div>
 
-        {/* Live Bidding Round Panel (shown when a player is active) */}
-        {activePlayer && (
-          <div className="glass p-6 mb-8" style={{ border: '2px solid #d4af37', background: 'rgba(10,15,28,0.9)' }}>
-            <div className="flex flex-col md:flex-row gap-6 items-center">
-              <div style={{ width: '140px', height: '140px', borderRadius: '14px', overflow: 'hidden', flexShrink: 0, border: '2px solid #d4af37' }}>
-                <img src={activePlayer.image} alt={activePlayer.name} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
-              </div>
-
-              <div className="flex-1 text-center md:text-left">
-                <div className="flex flex-wrap items-center gap-2 justify-center md:justify-start mb-2">
-                  <span className="text-xs font-black px-3 py-1 rounded-full uppercase" style={{ background: 'rgba(212,175,55,0.2)', color: '#d4af37' }}>
-                    {ua.status === 'paused' ? 'Paused' : 'Live Re-Auction'}
-                  </span>
-                  <span className="text-xs font-bold px-3 py-1 rounded-full" style={{ background: 'rgba(255,255,255,0.08)', color: '#fff' }}>
-                    {activePlayer.role}
-                  </span>
-                  <span className="text-xs font-bold px-3 py-1 rounded-full" style={{ background: 'rgba(255,255,255,0.08)', color: '#a0aaba' }}>
-                    {activePlayer.iplTeam} · {activePlayer.country}
-                  </span>
-                </div>
-                <h2 className="text-3xl font-black text-white">{activePlayer.name}</h2>
-                <div className="text-secondary text-sm mt-1">
-                  Base Price: <strong className="text-accent">₹{(activePlayer.basePrice || 0.25).toFixed(2)} Cr ({activePlayer.basePriceLabel || '₹25L'})</strong>
-                </div>
-              </div>
-
-              <div className="text-center" style={{ minWidth: '200px' }}>
-                <div className="text-xs text-secondary uppercase font-bold tracking-widest">Timer</div>
-                <div className={`text-5xl font-black ${localTimer <= 5 ? 'text-danger animate-pulse' : 'text-accent'}`}>
-                  {ua.status === 'paused' ? 'PAUSED' : `${localTimer}s`}
-                </div>
-                <div className="text-xs text-secondary uppercase font-bold tracking-widest mt-3">Current Bid</div>
-                <div className="text-3xl font-black text-white">₹{round2(ua.currentBid).toFixed(2)} Cr</div>
-                {ua.highestBidderName && (
-                  <div className="text-xs font-bold mt-1" style={{ color: '#00d084' }}>
-                    Highest Bidder: {ua.highestBidderName}
-                  </div>
-                )}
-              </div>
-            </div>
-
-            {/* Bidding & Host Controls */}
-            <div className="flex flex-wrap gap-3 justify-center items-center mt-6 pt-5" style={{ borderTop: '1px solid rgba(255,255,255,0.1)' }}>
-              {myTeam && (
-                <button
-                  className="btn btn-primary px-8 py-4 text-md font-black"
-                  onClick={() => this.handleBid(myTeam)}
-                  disabled={ua.status !== 'active' || !isMyTeamEligible || isMyTeamLeading || localTimer === 0}
-                >
-                  {isMyTeamLeading
-                    ? `Leading: ${myTeam.name}`
-                    : !isMyTeamEligible
-                      ? 'Team Ineligible'
-                      : `Bid ₹${nextBidAmount.toFixed(2)} Cr`}
-                </button>
-              )}
-
-              {(this.props.isHost || !this.props.roomCode) && (
-                <>
-                  {ua.status === 'active' ? (
-                    <button className="btn btn-outline py-3 px-5 text-xs" onClick={this.handlePause}>
-                      Pause
-                    </button>
-                  ) : (
-                    <button className="btn btn-outline py-3 px-5 text-xs" onClick={this.handleResume}>
-                      Resume
-                    </button>
-                  )}
-                  <button
-                    className="btn btn-primary py-3 px-5 text-xs"
-                    style={{ background: '#00d084', color: '#050508' }}
-                    onClick={() => this.finalizeCurrentPlayer(false)}
-                    disabled={!ua.highestBidderId}
-                  >
-                    Sell Now
-                  </button>
-                  <button
-                    className="btn btn-danger py-3 px-5 text-xs"
-                    onClick={() => this.finalizeCurrentPlayer(true)}
-                  >
-                    Mark Unsold
-                  </button>
-                </>
-              )}
-            </div>
-
-            {/* Bid History */}
-            {ua.bidHistory.length > 0 && (
-              <div className="mt-4 pt-3" style={{ borderTop: '1px solid rgba(255,255,255,0.08)', maxHeight: '130px', overflowY: 'auto' }}>
-                <div className="text-xs font-bold uppercase tracking-widest text-accent mb-2">Bid History</div>
-                {ua.bidHistory.slice(0, 8).map((b, i) => (
-                  <div key={i} className="flex justify-between text-xs py-1">
-                    <span><strong className="text-white">{b.teamName}</strong> bid <strong className="text-accent">₹{Number(b.amount).toFixed(2)} Cr</strong></span>
-                    <span className="text-secondary">{b.time}</span>
+        {/* Confirm Final Squads Modal */}
+        {showConfirmFinal && (
+          <div className="modal-overlay" onClick={() => this.setState({ showConfirmFinal: false })}>
+            <div className="modal-card max-w-lg w-full" onClick={(e) => e.stopPropagation()}>
+              <div className="text-xs font-bold uppercase tracking-widest text-accent mb-1">Step 5 — Final Squad Confirmation</div>
+              <h3 className="text-2xl font-black text-white mb-3">Confirm All Final Squads?</h3>
+              <p className="text-xs text-secondary mb-4">
+                Review each team's squad count and remaining purse before locking the auction and calculating Fantasy Scores &amp; Leaderboard.
+              </p>
+              <div className="max-h-56 overflow-y-auto mb-5 text-left">
+                {teams.map((t) => (
+                  <div key={t.id} className="flex justify-between items-center py-2 border-b border-white/10 text-xs">
+                    <div>
+                      <strong className="text-white">{t.name}</strong>{' '}
+                      <span className="text-secondary">({t.ownerName || t.name})</span>
+                    </div>
+                    <div className="text-right">
+                      <span className="text-white font-bold">{toArray(t.players).length} players</span> ·{' '}
+                      <span className="text-accent font-bold">{formatINR(t.purse)} left</span>
+                    </div>
                   </div>
                 ))}
               </div>
-            )}
+              <div className="flex gap-3 justify-center">
+                <button type="button" className="btn btn-primary px-6 py-2 text-xs font-black" onClick={this.handleConfirmFinalSquads}>
+                  Confirm &amp; Calculate Fantasy Scores
+                </button>
+                <button type="button" className="btn btn-outline px-6 py-2 text-xs" onClick={() => this.setState({ showConfirmFinal: false })}>
+                  Back
+                </button>
+              </div>
+            </div>
           </div>
         )}
 
-        {/* Unsold Players Selection List */}
-        <div className="glass p-6">
-          <div className="flex flex-col md:flex-row justify-between items-center gap-4 mb-6">
-            <h2 className="text-xl font-black text-accent uppercase tracking-widest">
-              Select Unsold Player ({filteredUnsold.length})
-            </h2>
-            <div className="flex flex-wrap gap-2 items-center">
-              {['All', 'Batsman', 'Wicketkeeper', 'All-rounder', 'Bowler'].map((role) => (
-                <button
-                  key={role}
-                  className={`btn text-xs py-2 px-3 ${roleFilter === role ? 'btn-primary' : 'btn-outline'}`}
-                  onClick={() => this.setState({ roleFilter: role })}
-                >
-                  {role}
-                </button>
-              ))}
-              <input
-                type="text"
-                placeholder="Search player or team..."
-                value={searchQuery}
-                onChange={(e) => this.setState({ searchQuery: e.target.value })}
-                style={{ maxWidth: '220px', padding: '8px 14px', fontSize: '0.85rem' }}
-              />
-            </div>
-          </div>
+        {activeTab === 'squads' && (
+          <TeamOwnerDashboard
+            teams={teams}
+            myTeamId={this.props.myTeamId}
+            roomCode={this.props.roomCode}
+            startingPurse={STARTING_PURSE_CR}
+            onlinePresence={onlinePresence}
+          />
+        )}
 
-          {filteredUnsold.length === 0 ? (
-            <div className="text-center py-12">
-              <div className="text-xl font-bold text-white mb-2">
-                {unsoldPlayers.length === 0 ? 'All unsold players have been processed!' : 'No players match your search.'}
-              </div>
-              {unsoldPlayers.length === 0 && (this.props.isHost || !this.props.roomCode) && (
-                <button className="btn btn-primary mt-4 px-8 py-3" onClick={this.handleEndUnsoldRound}>
-                  Calculate Fantasy Scores &amp; View Leaderboard
-                </button>
-              )}
-            </div>
-          ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))' }}>
-              {filteredUnsold.map((p) => {
-                const canStart = ua.status !== 'active' && (this.props.isHost || !this.props.roomCode || (myTeam && this.isTeamEligible(myTeam, p.basePrice || 0.25)));
-                return (
-                  <div key={p.id} className="glass-panel p-4 flex flex-col justify-between gap-3" style={{ border: '1px solid rgba(255,255,255,0.08)' }}>
-                    <div className="flex items-center gap-3">
-                      <img
-                        src={p.image}
-                        alt={p.name}
-                        style={{ width: '48px', height: '48px', borderRadius: '10px', objectFit: 'cover', flexShrink: 0, border: '1px solid rgba(212,175,55,0.4)' }}
-                      />
-                      <div className="min-w-0 flex-1">
-                        <div className="font-bold text-white text-sm truncate">{p.name}</div>
-                        <div className="text-xs text-secondary truncate">{p.role} · {p.iplTeam}</div>
-                        <div className="flex gap-2 items-center mt-1">
-                          <span className="text-xs text-accent font-bold">₹{(p.basePrice || 0.25).toFixed(2)} Cr</span>
-                          <span className="text-xs px-2 py-0.5 rounded" style={{ background: 'rgba(255,77,77,0.15)', color: '#ff8a8a' }}>
-                            Unsold
-                          </span>
-                          {p.isOverseas && (
-                            <span className="text-xs px-2 py-0.5 rounded" style={{ background: 'rgba(0,82,155,0.35)', color: '#8cc6ff' }}>
-                              OS
-                            </span>
-                          )}
+        {activeTab === 'stats' && (
+          <AuctionStatsPanel
+            teams={teams}
+            playersPool={masterPool}
+            unsoldPlayers={unsoldPlayers}
+            startingPurse={STARTING_PURSE_CR}
+          />
+        )}
+
+        {activeTab === 'players' && (
+          <PlayerExplorer
+            playersPool={masterPool}
+            teams={teams}
+            unsoldPlayers={unsoldPlayers}
+            currentPlayerId={activePlayer?.id || null}
+            playerBidHistory={this.state.roomData?.playerBidHistory || {}}
+            onNominateUnsold={this.handleSelectPlayer}
+            canNominate={!isSpectator && ua.status !== 'active' && (isHostOrSolo || (myTeam && this.isTeamEligible(myTeam, 0.25)))}
+          />
+        )}
+
+        {activeTab === 'reauction' && (
+          <>
+            {/* Eligibility Grid */}
+            <div className="mb-6">
+              <h2 className="text-sm font-black text-accent uppercase tracking-widest mb-3">
+                Team Eligibility &amp; Purse Status
+              </h2>
+              <div className="grid gap-3" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))' }}>
+                {teams.map((team) => {
+                  const squadSize = toArray(team.players).length;
+                  const purse = round2(team.purse);
+                  const slotsLeft = Math.max(0, MAX_SQUAD_SIZE - squadSize);
+                  const eligible = this.isTeamEligible(team, 0.25);
+                  const isMine = String(team.id) === String(this.props.myTeamId);
+
+                  return (
+                    <div
+                      key={team.id}
+                      className="glass p-3.5"
+                      style={{
+                        borderLeft: `4px solid ${eligible ? '#00d084' : '#ff4d4d'}`,
+                        borderColor: isMine ? '#d4af37' : undefined,
+                      }}
+                    >
+                      <div className="flex justify-between items-start gap-2">
+                        <div>
+                          <div className="font-black text-sm text-white">
+                            {team.name} {isMine && <span className="mini-tag mini-tag--gold">YOU</span>}
+                          </div>
+                          <div className="text-[11px] text-secondary">Owner: {team.ownerName || team.name}</div>
                         </div>
+                        <span className={`mini-tag ${eligible ? 'mini-tag--green' : 'mini-tag--red'}`}>
+                          {eligible ? 'ELIGIBLE' : squadSize >= MAX_SQUAD_SIZE ? 'FULL' : 'LOW PURSE'}
+                        </span>
+                      </div>
+                      <div className="flex justify-between text-xs mt-2 pt-2 border-t border-white/10">
+                        <span className="text-secondary">Squad: <strong className="text-white">{squadSize}/{MAX_SQUAD_SIZE}</strong> ({slotsLeft} open)</span>
+                        <strong className="text-accent">{formatINR(purse)}</strong>
                       </div>
                     </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Active Re-Auction Stage */}
+            {activePlayer && (
+              <div className="glass p-6 mb-6" style={{ border: '2px solid #d4af37', background: 'rgba(10,15,28,0.92)' }}>
+                <div className="flex flex-col md:flex-row gap-6 items-center">
+                  <div style={{ width: '130px', height: '130px', borderRadius: '14px', overflow: 'hidden', flexShrink: 0, border: '2px solid #d4af37' }}>
+                    <img src={activePlayer.image} alt={activePlayer.name} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                  </div>
+
+                  <div className="flex-1 text-center md:text-left">
+                    <div className="flex flex-wrap items-center gap-2 justify-center md:justify-start mb-2">
+                      <span className="mini-tag mini-tag--gold">{ua.status === 'paused' ? 'PAUSED' : 'LIVE RE-AUCTION'}</span>
+                      <span className="mini-tag mini-tag--gray">{activePlayer.role}</span>
+                      <span className="mini-tag mini-tag--blue">{activePlayer.iplTeam} · {activePlayer.country}</span>
+                    </div>
+                    <h2 className="text-3xl font-black text-white">{activePlayer.name}</h2>
+                    <div className="text-secondary text-xs mt-1">
+                      Base Price: <strong className="text-accent">{formatINR(activePlayer.basePrice || 0.25)}</strong>
+                    </div>
+                  </div>
+
+                  <div className="text-center" style={{ minWidth: '200px' }}>
+                    <div className="text-[10px] text-secondary uppercase font-bold tracking-widest">15s Timer</div>
+                    <div className={`text-5xl font-black ${localTimer <= 5 ? 'text-danger animate-pulse' : 'text-accent'}`}>
+                      {ua.status === 'paused' ? 'PAUSED' : `${localTimer}s`}
+                    </div>
+                    <div className="text-[10px] text-secondary uppercase font-bold tracking-widest mt-2">Highest Bid</div>
+                    <div className="text-3xl font-black text-white">{formatINR(currentBidVal)}</div>
+                    {ua.highestBidderName && (
+                      <div className="text-xs font-bold mt-1 text-success">
+                        {ua.highestBidderName} ({ua.highestBidderOwner || ua.highestBidderName})
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* Quick Bid Buttons */}
+                {!isSpectator && myTeam && (
+                  <div className="mt-5 pt-4 border-t border-white/10">
+                    <div className="quick-bid-grid max-w-xl mx-auto">
+                      {QUICK_BID_INCREMENTS.map((inc) => {
+                        const base = round2(activePlayer.basePrice || 0.25);
+                        const targetBid = ua.highestBidderId
+                          ? round2(ua.currentBid + inc.value)
+                          : round2(inc.value <= 0.25 ? base : base + inc.value - 0.25);
+                        const disabled =
+                          ua.status !== 'active' ||
+                          localTimer === 0 ||
+                          isMyTeamLeading ||
+                          !this.isTeamEligible(myTeam, targetBid);
+                        return (
+                          <button
+                            key={inc.label}
+                            type="button"
+                            className="quick-bid-btn"
+                            disabled={disabled}
+                            onClick={() => this.handleBid(myTeam, inc.value)}
+                          >
+                            <span className="quick-bid-inc">{inc.label}</span>
+                            <span className="quick-bid-total">→ {formatINR(targetBid)}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                    {isMyTeamLeading && (
+                      <div className="text-center text-xs text-success font-bold mt-2">
+                        ✓ You hold the highest bid ({myTeam.name})
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {isHostOrSolo && (
+                  <div className="flex flex-wrap gap-2 justify-center mt-4 pt-3 border-t border-white/10">
+                    {ua.status === 'active' ? (
+                      <button type="button" className="btn-xs-outline" onClick={this.handlePause}>⏸ Pause</button>
+                    ) : (
+                      <button type="button" className="btn-xs-primary" onClick={this.handleResume}>▶ Resume</button>
+                    )}
                     <button
-                      className="btn btn-primary w-full py-2 text-xs font-bold"
-                      onClick={() => this.handleSelectPlayer(p)}
-                      disabled={!canStart}
+                      type="button"
+                      className="btn-xs-primary"
+                      style={{ background: '#00d084', color: '#050508' }}
+                      onClick={() => this.finalizeCurrentPlayer(false)}
+                      disabled={!ua.highestBidderId}
                     >
-                      {ua.status === 'active' ? 'Round in Progress' : 'Select for Re-Auction'}
+                      ✓ Sell Now
+                    </button>
+                    <button type="button" className="btn-xs-danger" onClick={() => this.finalizeCurrentPlayer(true)}>
+                      ✕ Keep Unsold
                     </button>
                   </div>
-                );
-              })}
+                )}
+
+                {ua.bidHistory.length > 0 && (
+                  <div className="mt-4 pt-3 border-t border-white/10 max-h-36 overflow-y-auto">
+                    <div className="text-[10px] font-bold uppercase tracking-widest text-accent mb-1">Bid History</div>
+                    {ua.bidHistory.slice(0, 10).map((b, i) => (
+                      <div key={i} className="flex justify-between text-xs py-1">
+                        <span>
+                          <strong className="text-white">{b.teamName}</strong>{' '}
+                          <span className="text-secondary">({b.ownerName || b.teamName})</span> →{' '}
+                          <strong className="text-accent">{formatINR(b.amount)}</strong>
+                        </span>
+                        <span className="text-secondary">{b.time}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Unsold Player Nomination Pool with Search & Filters */}
+            <div className="glass p-5">
+              <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-3 mb-4">
+                <h2 className="text-lg font-black text-accent uppercase tracking-widest">
+                  Nominate Unsold Player ({filteredUnsold.length})
+                </h2>
+                <div className="explorer-filter-grid" style={{ maxWidth: '720px' }}>
+                  <input
+                    type="text"
+                    className="explorer-input"
+                    placeholder="Search player, franchise, country..."
+                    value={searchQuery}
+                    onChange={(e) => this.setState({ searchQuery: e.target.value })}
+                  />
+                  <select className="explorer-select" value={roleFilter} onChange={(e) => this.setState({ roleFilter: e.target.value })}>
+                    <option value="All">All Roles</option>
+                    <option value="Batsman">Batsman</option>
+                    <option value="Wicketkeeper">Wicketkeeper</option>
+                    <option value="All-rounder">All-rounder</option>
+                    <option value="Bowler">Bowler</option>
+                  </select>
+                  <select className="explorer-select" value={franchiseFilter} onChange={(e) => this.setState({ franchiseFilter: e.target.value })}>
+                    {franchises.map((f) => <option key={f} value={f}>{f === 'All' ? 'All Franchises' : f}</option>)}
+                  </select>
+                  <select className="explorer-select" value={countryFilter} onChange={(e) => this.setState({ countryFilter: e.target.value })}>
+                    {countries.map((c) => <option key={c} value={c}>{c === 'All' ? 'All Countries' : c}</option>)}
+                  </select>
+                </div>
+              </div>
+
+              {filteredUnsold.length === 0 ? (
+                <div className="text-center py-10">
+                  <div className="text-lg font-bold text-white mb-2">
+                    {unsoldPlayers.length === 0 ? 'All unsold players have been processed!' : 'No unsold players match your filters.'}
+                  </div>
+                  {unsoldPlayers.length === 0 && isHostOrSolo && (
+                    <button type="button" className="btn btn-primary mt-3 px-8 py-3" onClick={() => this.setState({ showConfirmFinal: true })}>
+                      Confirm Final Squads &amp; View Leaderboard
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <div className="grid gap-3" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(250px, 1fr))' }}>
+                  {filteredUnsold.map((p) => {
+                    const canStart =
+                      !isSpectator &&
+                      ua.status !== 'active' &&
+                      (isHostOrSolo || (myTeam && this.isTeamEligible(myTeam, p.basePrice || 0.25)));
+                    return (
+                      <div key={p.id} className="glass-panel p-3.5 flex flex-col justify-between gap-3 border border-white/10">
+                        <div className="flex items-center gap-3">
+                          <img src={p.image} alt={p.name} className="explorer-avatar" style={{ width: '44px', height: '44px' }} />
+                          <div className="min-w-0 flex-1">
+                            <div className="font-bold text-white text-sm truncate">{p.name}</div>
+                            <div className="text-xs text-secondary truncate">{p.role} · {p.iplTeam}</div>
+                            <div className="flex gap-1.5 items-center mt-1 flex-wrap">
+                              <span className="text-xs text-accent font-bold">{formatINR(p.basePrice || 0.25)}</span>
+                              <span className="mini-tag mini-tag--red">UNSOLD</span>
+                              {(p.isOverseas || p.country !== 'India') && <span className="mini-tag mini-tag--blue">OS</span>}
+                            </div>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          className="btn btn-primary w-full py-2 text-xs font-bold"
+                          onClick={() => this.handleSelectPlayer(p)}
+                          disabled={!canStart}
+                        >
+                          {ua.status === 'active' ? 'Round in Progress' : 'Nominate for Re-Auction'}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
-          )}
-        </div>
+          </>
+        )}
+
+        {/* Floating Chat Panel */}
+        {this.props.roomCode && (
+          <div className="floating-sidebar">
+            {chatOpen && (
+              <LiveChatPanel
+                roomCode={this.props.roomCode}
+                senderName={this.props.userName || myTeam?.ownerName || 'Viewer'}
+                currentUserUid={this.props.userUid}
+                isHost={this.props.isHost}
+                isSpectator={isSpectator}
+                participants={onlinePresence}
+                activityLog={toArray(this.state.roomData?.activity)}
+              />
+            )}
+            <div className="chat-toggle-bar !mt-0">
+              <button
+                type="button"
+                className="chat-toggle-btn w-full shadow-lg border border-accent border-opacity-30"
+                onClick={() => this.setState((s) => ({ chatOpen: !s.chatOpen }))}
+              >
+                {chatOpen ? '▼ Hide Chat & Activity' : `▲ Chat · Activity · Online (${onlinePresence.length})`}
+              </button>
+            </div>
+          </div>
+        )}
       </div>
     );
   }

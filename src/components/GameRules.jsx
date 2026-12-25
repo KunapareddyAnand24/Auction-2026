@@ -18,8 +18,8 @@ class GameRules extends Component {
                         <div className="flex gap-4 items-start">
                             <div className="w-10 h-10 rounded-full bg-accent text-dark flex items-center justify-center font-bold text-xl flex-shrink-0">2</div>
                             <div>
-                                <h3 className="text-lg font-bold text-white mb-1">Auction Timing</h3>
-                                <p className="text-secondary text-sm">You have <strong>20 seconds</strong> per player. Any last-second bids (under 5s) will reset the timer back to 5 seconds to give others a final chance!</p>
+                                <h3 className="text-lg font-bold text-white mb-1">15-Second Bidding &amp; Quick Bids</h3>
+                                <p className="text-secondary text-sm">Each player has a <strong>15-second</strong> server-synchronized countdown. Every valid new bid (using <strong>+₹25L, +₹50L, or +₹1Cr</strong>) resets the timer back to <strong>15 seconds</strong>!</p>
                             </div>
                         </div>
                         <div className="flex gap-4 items-start">

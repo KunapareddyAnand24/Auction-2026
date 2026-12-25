@@ -2104,17 +2104,8 @@ label {
 }
 
 /* ============================
-   TRANSFER WINDOW & PROFILE
+   PROFILE
    ============================ */
-.transfer-card {
-  transition: transform 0.3s ease, box-shadow 0.3s ease;
-}
-
-.transfer-card:hover {
-  transform: translateY(-5px);
-  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5), 0 0 20px rgba(212, 175, 55, 0.1);
-}
-
 .request-badge {
   animation: pulse-glow 2s infinite;
 }
@@ -3150,9 +3141,665 @@ label {
   .floating-sidebar {
     width: 100%;
     right: 0;
-    bottom: 0;
-    padding: 10px;
+    bottom: 42px;
+    padding: 8px;
     border-radius: 16px 16px 0 0;
     background: linear-gradient(180deg, transparent, rgba(0, 0, 0, 0.8) 15%);
+  }
+}
+
+/* =========================================
+   UPGRADED REAL-TIME AUCTION PLATFORM UI
+   ========================================= */
+
+.connection-banner {
+  padding: 10px 16px;
+  border-radius: 10px;
+  font-size: 0.8rem;
+  font-weight: 700;
+  text-align: center;
+  margin-bottom: 12px;
+}
+.connection-banner--offline {
+  background: rgba(255, 77, 77, 0.16);
+  border: 1px solid rgba(255, 77, 77, 0.5);
+  color: #ff9494;
+}
+.connection-banner--restored {
+  background: rgba(0, 208, 132, 0.15);
+  border: 1px solid rgba(0, 208, 132, 0.45);
+  color: #00d084;
+}
+
+.auction-topbar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+}
+.set-banner-inline {
+  font-weight: 900;
+  font-size: 0.8rem;
+  letter-spacing: 0.08em;
+  color: #d4af37;
+  text-transform: uppercase;
+}
+.conn-pill {
+  font-size: 0.68rem;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  padding: 3px 9px;
+  border-radius: 999px;
+  text-transform: uppercase;
+}
+.conn-pill.online {
+  background: rgba(0, 208, 132, 0.15);
+  color: #00d084;
+  border: 1px solid rgba(0, 208, 132, 0.35);
+}
+.conn-pill.offline {
+  background: rgba(255, 77, 77, 0.2);
+  color: #ff6b6b;
+  border: 1px solid rgba(255, 77, 77, 0.4);
+}
+
+/* Workspace Tabs */
+.workspace-tabs {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  padding-bottom: 4px;
+  -webkit-overflow-scrolling: touch;
+}
+.workspace-tab {
+  background: rgba(15, 20, 35, 0.7);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  color: #a0aaba;
+  padding: 9px 16px;
+  border-radius: 10px;
+  font-size: 0.8rem;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 0.2s ease;
+}
+.workspace-tab:hover {
+  border-color: rgba(212, 175, 55, 0.45);
+  color: #fff;
+}
+.workspace-tab.active {
+  background: linear-gradient(135deg, rgba(212, 175, 55, 0.24), rgba(0, 82, 155, 0.35));
+  border-color: #d4af37;
+  color: #fff;
+}
+
+/* Quick Bid Grid */
+.quick-bid-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 10px;
+  width: 100%;
+}
+.quick-bid-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  padding: 13px 10px;
+  border-radius: 12px;
+  border: 1px solid rgba(212, 175, 55, 0.55);
+  background: linear-gradient(135deg, rgba(212, 175, 55, 0.2), rgba(0, 28, 88, 0.75));
+  color: #fff;
+  cursor: pointer;
+  transition: transform 0.15s ease, box-shadow 0.2s ease, opacity 0.2s ease;
+  min-height: 58px;
+}
+.quick-bid-btn:hover:not(:disabled) {
+  transform: translateY(-2px);
+  box-shadow: 0 6px 20px rgba(212, 175, 55, 0.3);
+  border-color: #d4af37;
+}
+.quick-bid-btn:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+}
+.quick-bid-inc {
+  font-size: 1.05rem;
+  font-weight: 900;
+  color: #d4af37;
+}
+.quick-bid-total {
+  font-size: 0.72rem;
+  color: #dce4f2;
+  font-weight: 700;
+}
+
+.timer-progress-track {
+  width: 100%;
+  height: 6px;
+  background: rgba(255, 255, 255, 0.1);
+  border-radius: 999px;
+  overflow: hidden;
+}
+.timer-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.25s linear;
+}
+
+.base-price-banner {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(212, 175, 55, 0.08);
+  border: 1px solid rgba(212, 175, 55, 0.28);
+}
+
+.leading-bidder-banner {
+  display: inline-block;
+  margin: 12px auto 0;
+  padding: 10px 20px;
+  border-radius: 12px;
+  text-align: center;
+}
+.leading-bidder-banner.mine {
+  background: rgba(212, 175, 55, 0.18);
+  border: 1px solid rgba(212, 175, 55, 0.6);
+  color: #d4af37;
+}
+.leading-bidder-banner.other {
+  background: rgba(0, 208, 132, 0.15);
+  border: 1px solid rgba(0, 208, 132, 0.5);
+  color: #00d084;
+}
+
+.host-control-strip {
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px dashed rgba(212, 175, 55, 0.4);
+  background: rgba(0, 0, 0, 0.25);
+}
+
+/* Micro Buttons & Tags */
+.btn-xs-outline,
+.btn-xs-primary,
+.btn-xs-danger {
+  padding: 5px 10px;
+  font-size: 0.7rem;
+  font-weight: 800;
+  border-radius: 7px;
+  cursor: pointer;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  border: 1px solid transparent;
+  transition: all 0.15s ease;
+  white-space: nowrap;
+}
+.btn-xs-outline {
+  background: rgba(255, 255, 255, 0.05);
+  border-color: rgba(255, 255, 255, 0.2);
+  color: #fff;
+}
+.btn-xs-outline:hover:not(:disabled) {
+  border-color: #d4af37;
+  color: #d4af37;
+}
+.btn-xs-primary {
+  background: #d4af37;
+  color: #050508;
+}
+.btn-xs-primary:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+.btn-xs-danger {
+  background: rgba(255, 77, 77, 0.2);
+  border-color: rgba(255, 77, 77, 0.5);
+  color: #ff8a8a;
+}
+.btn-link-reset {
+  background: none;
+  border: none;
+  color: #d4af37;
+  font-size: 0.72rem;
+  font-weight: 700;
+  cursor: pointer;
+  text-decoration: underline;
+}
+
+.mini-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 6px;
+  border-radius: 999px;
+  font-size: 0.62rem;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.mini-tag--gold { background: rgba(212, 175, 55, 0.22); color: #f5d66b; }
+.mini-tag--green { background: rgba(0, 208, 132, 0.18); color: #00d084; }
+.mini-tag--red { background: rgba(255, 77, 77, 0.2); color: #ff8a8a; }
+.mini-tag--blue { background: rgba(56, 189, 248, 0.2); color: #7dd3fc; }
+.mini-tag--purple { background: rgba(168, 85, 247, 0.22); color: #d8b4fe; }
+.mini-tag--gray { background: rgba(255, 255, 255, 0.1); color: #cbd5e1; }
+
+.presence-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.25);
+  display: inline-block;
+  flex-shrink: 0;
+}
+.presence-dot.online {
+  background: #00d084;
+  box-shadow: 0 0 8px #00d084;
+}
+
+/* Team Owner Dashboard */
+.owner-team-tabs {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  margin-bottom: 14px;
+  padding-bottom: 4px;
+}
+.owner-team-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 14px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(15, 20, 35, 0.65);
+  color: #cbd5e1;
+  font-size: 0.78rem;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.owner-team-tab.active {
+  border-color: #d4af37;
+  background: rgba(212, 175, 55, 0.16);
+  color: #fff;
+}
+.owner-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+  gap: 10px;
+}
+.owner-kpi-box {
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 10px;
+  padding: 12px;
+}
+.owner-kpi-box--highlight {
+  border-color: rgba(212, 175, 55, 0.45);
+  background: rgba(212, 175, 55, 0.08);
+}
+.owner-kpi-label {
+  font-size: 0.66rem;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: #a0aaba;
+  font-weight: 700;
+  margin-bottom: 4px;
+}
+.owner-kpi-value {
+  font-size: 1.2rem;
+  font-weight: 900;
+}
+.role-dist-chip {
+  font-size: 0.72rem;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid;
+  background: rgba(0, 0, 0, 0.25);
+}
+.squad-role-sections-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 16px;
+}
+.squad-role-card {
+  padding: 16px;
+}
+.squad-role-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding-bottom: 10px;
+  margin-bottom: 10px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+.squad-role-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 290px;
+  overflow-y: auto;
+}
+.squad-player-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+/* Auction Statistics */
+.stats-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 14px;
+}
+.stats-counts-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 12px;
+}
+.stats-kpi-label {
+  font-size: 0.68rem;
+  text-transform: uppercase;
+  letter-spacing: 0.09em;
+  color: #a0aaba;
+  font-weight: 800;
+}
+.stats-kpi-main {
+  font-size: 1.7rem;
+  font-weight: 900;
+  margin: 4px 0;
+}
+.stat-bar-track {
+  width: 100%;
+  height: 9px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+.stat-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.4s ease;
+}
+
+/* Player Explorer */
+.explorer-filter-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px;
+  width: 100%;
+}
+.explorer-input,
+.explorer-select {
+  width: 100%;
+  background: rgba(5, 10, 22, 0.85);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #fff;
+  padding: 9px 12px;
+  border-radius: 8px;
+  font-size: 0.8rem;
+}
+.explorer-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.82rem;
+}
+.explorer-table th {
+  text-align: left;
+  padding: 10px 8px;
+  font-size: 0.68rem;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: #d4af37;
+  border-bottom: 1px solid rgba(212, 175, 55, 0.35);
+  white-space: nowrap;
+}
+.explorer-table td {
+  padding: 9px 8px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  vertical-align: middle;
+}
+.explorer-avatar {
+  width: 34px;
+  height: 34px;
+  border-radius: 8px;
+  object-fit: cover;
+  border: 1px solid rgba(212, 175, 55, 0.35);
+  flex-shrink: 0;
+}
+.status-pill {
+  display: inline-block;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 0.66rem;
+  font-weight: 800;
+  white-space: nowrap;
+}
+.stat-mini-input {
+  width: 64px;
+  padding: 4px 6px;
+  font-size: 0.75rem;
+  background: rgba(0, 0, 0, 0.5);
+  border: 1px solid rgba(212, 175, 55, 0.4);
+  color: #fff;
+  border-radius: 6px;
+  text-align: center;
+}
+
+/* Invite Link Box */
+.invite-link-box {
+  padding: 12px;
+  border-radius: 12px;
+  background: rgba(212, 175, 55, 0.07);
+  border: 1px solid rgba(212, 175, 55, 0.3);
+}
+
+/* Live Chat Upgraded */
+.live-chat-upgraded .chat-tabs-bar {
+  display: flex;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+}
+.chat-tab-btn {
+  flex: 1;
+  background: transparent;
+  border: none;
+  color: #a0aaba;
+  font-size: 0.72rem;
+  font-weight: 800;
+  padding: 9px 6px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  border-bottom: 2px solid transparent;
+}
+.chat-tab-btn.active {
+  color: #d4af37;
+  border-bottom-color: #d4af37;
+  background: rgba(212, 175, 55, 0.08);
+}
+.chat-notice-toast {
+  font-size: 0.7rem;
+  padding: 5px 10px;
+  text-align: center;
+  background: rgba(212, 175, 55, 0.16);
+  color: #f5d66b;
+}
+.chat-reactions-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 5px;
+}
+.reaction-pill {
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 999px;
+  padding: 1px 6px;
+  font-size: 0.68rem;
+  color: #cbd5e1;
+  cursor: pointer;
+}
+.reaction-pill.active {
+  border-color: #d4af37;
+  background: rgba(212, 175, 55, 0.22);
+  color: #fff;
+}
+.chat-msg-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 4px;
+}
+.chat-micro-btn {
+  background: none;
+  border: none;
+  color: #94a3b8;
+  font-size: 0.62rem;
+  font-weight: 700;
+  cursor: pointer;
+  padding: 0;
+}
+.chat-micro-btn:hover {
+  text-decoration: underline;
+  color: #fff;
+}
+.emoji-picker-strip {
+  display: flex;
+  justify-content: space-around;
+  padding: 6px 8px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(0, 0, 0, 0.35);
+}
+.emoji-pick-btn {
+  background: none;
+  border: none;
+  font-size: 1.15rem;
+  cursor: pointer;
+}
+.chat-emoji-toggle {
+  background: transparent;
+  border: none;
+  font-size: 1.1rem;
+  cursor: pointer;
+  padding: 0 4px;
+}
+.activity-feed-item {
+  padding: 7px 9px;
+  border-left: 3px solid #d4af37;
+  background: rgba(255, 255, 255, 0.03);
+  border-radius: 0 6px 6px 0;
+  margin-bottom: 6px;
+}
+.online-user-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 7px 6px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+.report-card {
+  padding: 7px 9px;
+  border-radius: 6px;
+  background: rgba(255, 77, 77, 0.08);
+  border: 1px solid rgba(255, 77, 77, 0.25);
+  margin-bottom: 6px;
+}
+
+/* Smooth CSS Bottom Ticker (replaces <marquee>) */
+.sold-ticker-bar {
+  position: fixed;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  background: rgba(5, 5, 10, 0.96);
+  border-top: 2px solid #d4af37;
+  z-index: 9000;
+  overflow: hidden;
+  padding: 9px 0;
+  box-shadow: 0 -4px 16px rgba(0, 0, 0, 0.5);
+}
+.sold-ticker-track {
+  display: inline-flex;
+  gap: 44px;
+  white-space: nowrap;
+  animation: ticker-scroll 34s linear infinite;
+}
+.sold-ticker-track:hover {
+  animation-play-state: paused;
+}
+.sold-ticker-item {
+  font-size: 0.88rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+@keyframes ticker-scroll {
+  0% { transform: translateX(0); }
+  100% { transform: translateX(-50%); }
+}
+
+/* Mobile & Tablet Responsive Refinements */
+@media (max-width: 1024px) {
+  .floating-sidebar {
+    position: fixed;
+    right: 10px;
+    bottom: 46px;
+    width: min(320px, calc(100vw - 20px));
+    z-index: 9500;
+  }
+}
+
+@media (max-width: 768px) {
+  .navbar {
+    flex-wrap: wrap;
+    gap: 10px;
+    padding: 10px 14px;
+  }
+  .auction-topbar {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+  .quick-bid-grid {
+    gap: 6px;
+  }
+  .quick-bid-btn {
+    padding: 10px 6px;
+  }
+  .quick-bid-inc {
+    font-size: 0.9rem;
+  }
+  .quick-bid-total {
+    font-size: 0.65rem;
+  }
+  .explorer-filter-grid {
+    grid-template-columns: 1fr;
+  }
+  .squad-role-sections-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 520px) {
+  .owner-kpi-grid {
+    grid-template-columns: repeat(2, 1fr);
+  }
+  .stats-kpi-grid,
+  .stats-counts-row {
+    grid-template-columns: 1fr 1fr;
+  }
+  .sold-ticker-item {
+    font-size: 0.74rem;
   }
 }

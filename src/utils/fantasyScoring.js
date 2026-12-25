@@ -181,10 +181,25 @@ export function calculateRoleDistribution(players = []) {
  * Includes players purchased in both Main Auction ('Sold') and Unsold Players Auction ('Re-Auctioned').
  * Guarantees no duplicate players are counted.
  */
-export function calculateTeamLeaderboard(teams = [], startingPurse = STARTING_PURSE_CR) {
+export function calculateTeamLeaderboard(teams = [], startingPurse = STARTING_PURSE_CR, customStatsMap = null) {
   const entries = (teams || []).map((team) => {
     const uniquePlayers = deduplicatePlayers(team.players || []);
-    const scoredPlayers = uniquePlayers.map((p) => {
+    const scoredPlayers = uniquePlayers.map((rawPlayer) => {
+      const custom = customStatsMap && customStatsMap[String(rawPlayer.id)];
+      const p = custom
+        ? {
+            ...rawPlayer,
+            stats: {
+              ...(rawPlayer.stats || {}),
+              matches: Number(custom.matches) || 0,
+              runs: Number(custom.runs) || 0,
+              wickets: Number(custom.wickets) || 0,
+              strikeRate: Number(custom.strikeRate) || 0,
+              economy: Number(custom.economy) || 0,
+            },
+            hasCustomStats: true,
+          }
+        : rawPlayer;
       const breakdown = calculatePlayerFantasyBreakdown(p);
       return {
         ...p,

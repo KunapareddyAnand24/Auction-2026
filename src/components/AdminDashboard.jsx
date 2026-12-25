@@ -207,9 +207,15 @@ class AdminDashboard extends Component {
                                         {r.teams && r.teams.length > 0 && (
                                             <button
                                                 className="btn btn-outline text-xs py-1 px-3"
-                                                onClick={() => exportAllTeamsExcel(r.teams, r.id)}
+                                                onClick={() =>
+                                                    exportAllTeamsExcel(r.teams, r.id, {
+                                                        playersPool: r.playersPool || [],
+                                                        unsoldPlayers: r.unsoldPlayers || [],
+                                                        customStatsMap: r.customPlayerStats || null,
+                                                    })
+                                                }
                                             >
-                                                Download All Teams Excel
+                                                Download Complete Admin Excel
                                             </button>
                                         )}
                                     </div>

@@ -64,8 +64,8 @@ const AUCTION_RULES = [
   {
     num: '2',
     color: '#4fc3f7',
-    title: 'Bidding & Timer',
-    desc: 'Each player gets 20 seconds. Any bid in the last 5 seconds resets the timer to +5 seconds for a final chance. Bid in increments of 0.25 Cr.',
+    title: 'Bidding & 15s Timer',
+    desc: 'Each player gets a 15-second server-authoritative countdown. Every valid bid (+₹25L, +₹50L, or +₹1Cr) resets the timer to 15 seconds.',
   },
   {
     num: '3',

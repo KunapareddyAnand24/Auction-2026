@@ -1,5 +1,6 @@
 import * as XLSX from 'xlsx';
-import { calculateTeamLeaderboard, STARTING_PURSE_CR } from './fantasyScoring';
+import { calculateTeamLeaderboard, STARTING_PURSE_CR } from './fantasyScoring.js';
+import { computeAuctionStatistics } from './auctionHelpers.js';
 
 const CURRENCY_FMT = '"₹"#,##0.00" Cr"';
 const NUMBER_FMT = '#,##0.00';
@@ -278,16 +279,200 @@ function buildCombinedTeamSheet(entry, totalTeams) {
   return ws;
 }
 
+function buildAuctionStatisticsSheet(stats, roomCode) {
+  const rows = [
+    [`APL AUCTION 2026 — ADVANCED AUCTION STATISTICS (Room: ${roomCode || 'SOLO'})`],
+    [`Generated At: ${new Date().toLocaleString()}`],
+    [],
+    ['KEY METRIC', 'VALUE', 'DETAILS'],
+    ['Total Players Sold', stats.totalSold, `${stats.totalMainSold} Main Auction / ${stats.totalReAuctionSold} Re-Auctioned`],
+    ['Total Unsold Players', stats.totalUnsold, `${stats.remainingAvailable} Remaining in Pool`],
+    ['Total Auction Spending (₹ Cr)', stats.totalSpending, `Across ${stats.teamSpending.length} Teams`],
+    ['Average Player Purchase Price (₹ Cr)', stats.averagePrice, `${stats.indianSold} Indian / ${stats.overseasSold} Overseas Sold`],
+    [
+      'Most Expensive Player',
+      stats.mostExpensivePlayer ? stats.mostExpensivePlayer.soldPrice : 0,
+      stats.mostExpensivePlayer ? `${stats.mostExpensivePlayer.name} (${stats.mostExpensivePlayer.role}) — ${stats.mostExpensivePlayer.teamName}` : 'N/A',
+    ],
+    [
+      'Cheapest Player Purchase',
+      stats.cheapestPlayer ? stats.cheapestPlayer.soldPrice : 0,
+      stats.cheapestPlayer ? `${stats.cheapestPlayer.name} (${stats.cheapestPlayer.role}) — ${stats.cheapestPlayer.teamName}` : 'N/A',
+    ],
+    [
+      'Highest-Spending Team',
+      stats.highestSpendingTeam ? stats.highestSpendingTeam.amountSpent : 0,
+      stats.highestSpendingTeam ? `${stats.highestSpendingTeam.teamName} (Owner: ${stats.highestSpendingTeam.ownerName})` : 'N/A',
+    ],
+    [],
+    ['TEAM-WISE SPENDING COMPARISON'],
+    ['Team Name', 'Owner', 'Squad Size', 'Available Slots', 'Total Purse (₹ Cr)', 'Amount Spent (₹ Cr)', 'Remaining Purse (₹ Cr)', 'Budget Used (%)'],
+  ];
+
+  const teamStartRow = rows.length + 1;
+  stats.teamSpending.forEach((t) => {
+    rows.push([
+      t.teamName,
+      t.ownerName,
+      t.playersCount,
+      t.availableSlots,
+      t.totalPurse,
+      t.amountSpent,
+      t.remainingPurse,
+      t.spendPercent,
+    ]);
+  });
+  const teamEndRow = rows.length;
+
+  rows.push([]);
+  rows.push(['PLAYER CATEGORY-WISE SPENDING']);
+  rows.push(['Playing Role', 'Players Sold', 'Total Spent (₹ Cr)', 'Average Price (₹ Cr)', 'Share of Spend (%)', 'Most Expensive in Role', 'Top Price (₹ Cr)']);
+  const catStartRow = rows.length + 1;
+  stats.categorySpending.forEach((c) => {
+    rows.push([
+      c.role,
+      c.count,
+      c.totalSpent,
+      c.averagePrice,
+      c.sharePercent,
+      c.highestPlayer || 'N/A',
+      c.highestPrice,
+    ]);
+  });
+  const catEndRow = rows.length;
+
+  const ws = XLSX.utils.aoa_to_sheet(rows);
+  ws['!cols'] = [
+    { wch: 30 }, { wch: 20 }, { wch: 22 }, { wch: 18 },
+    { wch: 18 }, { wch: 22 }, { wch: 22 }, { wch: 16 },
+  ];
+  ws['!merges'] = [
+    { s: { r: 0, c: 0 }, e: { r: 0, c: 7 } },
+    { s: { r: 1, c: 0 }, e: { r: 1, c: 7 } },
+    { s: { r: 12, c: 0 }, e: { r: 12, c: 7 } },
+    { s: { r: catStartRow - 3, c: 0 }, e: { r: catStartRow - 3, c: 6 } },
+  ];
+
+  setCellFormat(ws, 'B5', INT_FMT);
+  setCellFormat(ws, 'B6', INT_FMT);
+  setCellFormat(ws, 'B7', CURRENCY_FMT);
+  setCellFormat(ws, 'B8', CURRENCY_FMT);
+  setCellFormat(ws, 'B9', CURRENCY_FMT);
+  setCellFormat(ws, 'B10', CURRENCY_FMT);
+  setCellFormat(ws, 'B11', CURRENCY_FMT);
+
+  for (let r = teamStartRow; r <= teamEndRow; r++) {
+    setCellFormat(ws, `C${r}`, INT_FMT);
+    setCellFormat(ws, `D${r}`, INT_FMT);
+    setCellFormat(ws, `E${r}`, CURRENCY_FMT);
+    setCellFormat(ws, `F${r}`, CURRENCY_FMT);
+    setCellFormat(ws, `G${r}`, CURRENCY_FMT);
+    setCellFormat(ws, `H${r}`, NUMBER_FMT);
+  }
+
+  for (let r = catStartRow; r <= catEndRow; r++) {
+    setCellFormat(ws, `B${r}`, INT_FMT);
+    setCellFormat(ws, `C${r}`, CURRENCY_FMT);
+    setCellFormat(ws, `D${r}`, CURRENCY_FMT);
+    setCellFormat(ws, `E${r}`, NUMBER_FMT);
+    setCellFormat(ws, `G${r}`, CURRENCY_FMT);
+  }
+
+  return ws;
+}
+
+function buildFantasyScoresSheet(leaderboard, roomCode) {
+  const rows = [
+    [`APL AUCTION 2026 — FANTASY SCORES & LEADERBOARD (Room: ${roomCode || 'SOLO'})`],
+    [`Note: Calculated strictly from stored / admin-synced player match statistics. Players without stats score 0.`],
+    [],
+    ['TEAM RANKINGS'],
+    ['Rank', 'Team Name', 'Owner', 'Squad Size', 'Total Spent (₹ Cr)', 'Remaining Purse (₹ Cr)', 'Total Fantasy Points'],
+  ];
+
+  const rankStart = rows.length + 1;
+  leaderboard.forEach((e) => {
+    rows.push([
+      e.rank,
+      e.teamName,
+      e.ownerName,
+      e.totalPlayers,
+      e.amountSpent,
+      e.remainingPurse,
+      e.totalFantasyScore,
+    ]);
+  });
+  const rankEnd = rows.length;
+
+  rows.push([]);
+  rows.push(['INDIVIDUAL PLAYER FANTASY BREAKDOWN']);
+  rows.push([
+    'Team Name', 'Player Name', 'Role', 'Matches', 'Batting Pts', 'SR Bonus',
+    'Bowling Pts', 'Eco Bonus', 'Total Fantasy Pts', 'Data Source',
+  ]);
+  const pStart = rows.length + 1;
+  leaderboard.forEach((entry) => {
+    entry.players.forEach((p) => {
+      const b = p.fantasyBreakdown || {};
+      rows.push([
+        entry.teamName,
+        p.name,
+        p.role,
+        b.matches || 0,
+        b.battingPoints || 0,
+        b.srBonus || 0,
+        b.bowlingPoints || 0,
+        b.ecoBonus || 0,
+        p.fantasyScore || 0,
+        p.hasCustomStats ? 'Admin Synced' : (b.hasStats ? 'Master Stats' : 'No Stats'),
+      ]);
+    });
+  });
+  const pEnd = rows.length;
+
+  const ws = XLSX.utils.aoa_to_sheet(rows);
+  ws['!cols'] = [
+    { wch: 22 }, { wch: 24 }, { wch: 15 }, { wch: 10 },
+    { wch: 14 }, { wch: 12 }, { wch: 14 }, { wch: 12 },
+    { wch: 18 }, { wch: 16 },
+  ];
+  ws['!merges'] = [
+    { s: { r: 0, c: 0 }, e: { r: 0, c: 9 } },
+    { s: { r: 1, c: 0 }, e: { r: 1, c: 9 } },
+    { s: { r: 3, c: 0 }, e: { r: 3, c: 6 } },
+    { s: { r: pStart - 3, c: 0 }, e: { r: pStart - 3, c: 9 } },
+  ];
+
+  for (let r = rankStart; r <= rankEnd; r++) {
+    setCellFormat(ws, `A${r}`, INT_FMT);
+    setCellFormat(ws, `D${r}`, INT_FMT);
+    setCellFormat(ws, `E${r}`, CURRENCY_FMT);
+    setCellFormat(ws, `F${r}`, CURRENCY_FMT);
+    setCellFormat(ws, `G${r}`, NUMBER_FMT);
+  }
+  for (let r = pStart; r <= pEnd; r++) {
+    setCellFormat(ws, `D${r}`, INT_FMT);
+    setCellFormat(ws, `E${r}`, NUMBER_FMT);
+    setCellFormat(ws, `F${r}`, NUMBER_FMT);
+    setCellFormat(ws, `G${r}`, NUMBER_FMT);
+    setCellFormat(ws, `H${r}`, NUMBER_FMT);
+    setCellFormat(ws, `I${r}`, NUMBER_FMT);
+  }
+
+  return ws;
+}
+
 /**
  * Download a 3-sheet Excel (.xlsx) report for a single team owner.
  */
 export function exportTeamExcel(teamsOrEntry, myTeamId = null, options = {}) {
   const startingPurse = options.startingPurse || STARTING_PURSE_CR;
+  const customStatsMap = options.customStatsMap || null;
   let entry = null;
   let totalTeams = 1;
 
   if (Array.isArray(teamsOrEntry)) {
-    const leaderboard = calculateTeamLeaderboard(teamsOrEntry, startingPurse);
+    const leaderboard = calculateTeamLeaderboard(teamsOrEntry, startingPurse, customStatsMap);
     totalTeams = leaderboard.length;
     entry = leaderboard.find((t) => String(t.teamId) === String(myTeamId)) || leaderboard[0];
   } else {
@@ -301,9 +486,18 @@ export function exportTeamExcel(teamsOrEntry, myTeamId = null, options = {}) {
   }
 
   const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, buildTeamSummarySheet(entry, totalTeams), 'Team Summary');
-  XLSX.utils.book_append_sheet(wb, buildPlayerListSheet(entry), 'Complete Player List');
-  XLSX.utils.book_append_sheet(wb, buildRoleDistributionSheet(entry), 'Role Distribution');
+  const summaryWs = buildTeamSummarySheet(entry, totalTeams);
+  summaryWs['!merges'] = [{ s: { r: 0, c: 0 }, e: { r: 0, c: 1 } }];
+  const playersWs = buildPlayerListSheet(entry);
+  if (entry.players.length > 0) {
+    playersWs['!autofilter'] = { ref: `A1:I${entry.players.length + 1}` };
+  }
+  const rolesWs = buildRoleDistributionSheet(entry);
+  rolesWs['!merges'] = [{ s: { r: 0, c: 0 }, e: { r: 0, c: 1 } }];
+
+  XLSX.utils.book_append_sheet(wb, summaryWs, 'Team Summary');
+  XLSX.utils.book_append_sheet(wb, playersWs, 'Complete Player List');
+  XLSX.utils.book_append_sheet(wb, rolesWs, 'Role Distribution');
 
   const suffix = options.roomCode ? `_${sanitizeFileName(options.roomCode)}` : '';
   const filename = `APL_2026_${sanitizeFileName(entry.teamName)}${suffix}.xlsx`;
@@ -314,19 +508,25 @@ export function exportTeamExcel(teamsOrEntry, myTeamId = null, options = {}) {
  * Download complete Admin Excel (.xlsx) workbook containing:
  *  - Auction Summary (all teams leaderboard + role totals)
  *  - All Sold Players (every sold/re-auctioned player)
+ *  - Auction Statistics (KPIs, team spending, category spending)
+ *  - Fantasy Scores (team rankings + player breakdown)
  *  - One dedicated sheet per team
  */
 export function exportAllTeamsExcel(teams = [], roomCode = 'ALL', options = {}) {
   const startingPurse = options.startingPurse || STARTING_PURSE_CR;
-  const leaderboard = calculateTeamLeaderboard(teams, startingPurse);
+  const customStatsMap = options.customStatsMap || null;
+  const playersPool = options.playersPool || [];
+  const unsoldPlayers = options.unsoldPlayers || [];
+  const leaderboard = calculateTeamLeaderboard(teams, startingPurse, customStatsMap);
 
   if (leaderboard.length === 0) {
     alert('No teams available to export.');
     return;
   }
 
+  const stats = computeAuctionStatistics(teams, playersPool, unsoldPlayers, startingPurse);
   const wb = XLSX.utils.book_new();
-  const usedNames = new Set(['auction summary', 'all sold players']);
+  const usedNames = new Set(['auction summary', 'all sold players', 'auction statistics', 'fantasy scores']);
 
   // Sheet 1: Auction Summary
   const summaryRows = [
@@ -480,6 +680,19 @@ export function exportAllTeamsExcel(teams = [], roomCode = 'ALL', options = {}) 
     setFormulaCell(allPlayersWs, `I${totalR}`, `SUM(I2:I${lastData})`, allFantasySum, NUMBER_FMT);
   }
   XLSX.utils.book_append_sheet(wb, allPlayersWs, 'All Sold Players');
+  if (soldCount > 0) {
+    allPlayersWs['!autofilter'] = { ref: `A1:I${soldCount + 1}` };
+  }
+  summaryWs['!merges'] = [
+    { s: { r: 0, c: 0 }, e: { r: 0, c: 15 } },
+    { s: { r: 1, c: 0 }, e: { r: 1, c: 15 } },
+  ];
+
+  // Sheet 3: Auction Statistics
+  XLSX.utils.book_append_sheet(wb, buildAuctionStatisticsSheet(stats, roomCode), 'Auction Statistics');
+
+  // Sheet 4: Fantasy Scores
+  XLSX.utils.book_append_sheet(wb, buildFantasyScoresSheet(leaderboard, roomCode), 'Fantasy Scores');
 
   // Dedicated Sheet per Team
   leaderboard.forEach((entry) => {

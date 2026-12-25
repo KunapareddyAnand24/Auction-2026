@@ -6,13 +6,27 @@ import {
   STARTING_PURSE_CR,
   calculateTeamLeaderboard,
 } from '../utils/fantasyScoring';
+import { formatINR, toArray } from '../utils/auctionHelpers';
 import { exportTeamExcel, exportAllTeamsExcel } from '../utils/excelExport';
+import TeamOwnerDashboard from './TeamOwnerDashboard';
+import AuctionStatsPanel from './AuctionStatsPanel';
+import PlayerExplorer from './PlayerExplorer';
 
 class ResultsPage extends Component {
   state = {
     roomData: null,
+    activeTab: 'leaderboard', // 'leaderboard' | 'squads' | 'stats' | 'players' | 'sync'
     expandedTeams: {},
     historySaved: false,
+    syncMessage: '',
+    editingPlayerId: null,
+    statForm: {
+      matches: 0,
+      runs: 0,
+      wickets: 0,
+      strikeRate: 0,
+      economy: 0,
+    },
   };
 
   roomListener = null;
@@ -28,7 +42,7 @@ class ResultsPage extends Component {
             status: 'finished',
           },
         },
-        () => this.persistResultsIfNeeded(this.props.teams)
+        () => this.persistResultsIfNeeded(this.props.teams, null)
       );
     }
   }
@@ -43,21 +57,20 @@ class ResultsPage extends Component {
       const data = snapshot.val();
       if (data) {
         this.setState({ roomData: data }, () => {
-          this.persistResultsIfNeeded(data.teams || []);
+          this.persistResultsIfNeeded(data.teams || [], data.customPlayerStats || null);
         });
       }
     });
   };
 
-  persistResultsIfNeeded = async (teams) => {
+  persistResultsIfNeeded = async (teams, customStatsMap) => {
     if (this.state.historySaved || !teams || teams.length === 0) return;
 
-    const leaderboard = calculateTeamLeaderboard(teams, STARTING_PURSE_CR);
+    const leaderboard = calculateTeamLeaderboard(teams, STARTING_PURSE_CR, customStatsMap);
     if (leaderboard.length === 0) return;
 
     this.setState({ historySaved: true });
 
-    // Persist computed final leaderboard in Firebase RTDB (host only to prevent redundant writes)
     if (db && this.props.roomCode && this.props.isHost) {
       try {
         const roomRef = ref(db, `rooms/${this.props.roomCode}`);
@@ -81,13 +94,11 @@ class ResultsPage extends Component {
       }
     }
 
-    // Save personal match history in Firestore if signed in
     if (auth?.currentUser && firestore) {
       const myEntry = leaderboard.find((e) => String(e.teamId) === String(this.props.myTeamId));
       const opponentEntry = leaderboard.find((e) => String(e.teamId) !== String(this.props.myTeamId));
       if (!myEntry) return;
 
-      // Guard against duplicate Firestore writes per room/session
       const guardKey = `apl_history_saved_${this.props.roomCode || 'solo'}_${myEntry.teamId}`;
       try {
         if (this.props.roomCode && localStorage.getItem(guardKey)) return;
@@ -125,10 +136,96 @@ class ResultsPage extends Component {
     }));
   };
 
-  render() {
+  handleOpenStatEditor = (player) => {
+    const stats = player.stats || {};
+    this.setState({
+      editingPlayerId: player.id,
+      statForm: {
+        matches: Number(stats.matches) || 0,
+        runs: Number(stats.runs) || 0,
+        wickets: Number(stats.wickets) || 0,
+        strikeRate: Number(stats.strikeRate) || 0,
+        economy: Number(stats.economy) || 0,
+      },
+    });
+  };
+
+  handleSavePlayerStats = async (player) => {
+    const { statForm } = this.state;
+    const cleanStats = {
+      matches: Math.max(0, Number(statForm.matches) || 0),
+      runs: Math.max(0, Number(statForm.runs) || 0),
+      wickets: Math.max(0, Number(statForm.wickets) || 0),
+      strikeRate: Math.max(0, Number(statForm.strikeRate) || 0),
+      economy: Math.max(0, Number(statForm.economy) || 0),
+      updatedAt: new Date().toISOString(),
+    };
+
+    if (db && this.props.roomCode) {
+      try {
+        await update(ref(db, `rooms/${this.props.roomCode}/customPlayerStats`), {
+          [String(player.id)]: cleanStats,
+        });
+        this.setState({
+          editingPlayerId: null,
+          syncMessage: `Updated real stats for ${player.name}. Click "Recalculate & Sync Leaderboard" to publish.`,
+        });
+      } catch (err) {
+        this.setState({ syncMessage: `Failed to save stats: ${err.message}` });
+      }
+    } else {
+      this.setState((prev) => ({
+        editingPlayerId: null,
+        roomData: {
+          ...(prev.roomData || {}),
+          customPlayerStats: {
+            ...(prev.roomData?.customPlayerStats || {}),
+            [String(player.id)]: cleanStats,
+          },
+        },
+        syncMessage: `Updated stats for ${player.name}.`,
+      }));
+    }
+  };
+
+  handleSyncLeaderboard = async () => {
     const teams = this.state.roomData?.teams || this.props.teams || [];
-    const leaderboard = calculateTeamLeaderboard(teams, STARTING_PURSE_CR);
-    const { expandedTeams } = this.state;
+    const customStatsMap = this.state.roomData?.customPlayerStats || null;
+    const leaderboard = calculateTeamLeaderboard(teams, STARTING_PURSE_CR, customStatsMap);
+
+    if (db && this.props.roomCode) {
+      try {
+        await update(ref(db, `rooms/${this.props.roomCode}`), {
+          finalLeaderboard: leaderboard.map((entry) => ({
+            rank: entry.rank,
+            teamId: entry.teamId,
+            teamName: entry.teamName,
+            ownerName: entry.ownerName,
+            totalPlayers: entry.totalPlayers,
+            totalPurse: entry.totalPurse,
+            amountSpent: entry.amountSpent,
+            remainingPurse: entry.remainingPurse,
+            totalFantasyScore: entry.totalFantasyScore,
+            roleDistribution: entry.roleDistribution,
+          })),
+          fantasyCalculatedAt: new Date().toISOString(),
+        });
+        this.setState({ syncMessage: '✓ Fantasy Leaderboard recalculated and synchronized to all participants!' });
+      } catch (err) {
+        this.setState({ syncMessage: `Sync failed: ${err.message}` });
+      }
+    } else {
+      this.setState({ syncMessage: '✓ Local Fantasy Leaderboard recalculated!' });
+    }
+  };
+
+  render() {
+    const teams = toArray(this.state.roomData?.teams || this.props.teams);
+    const customStatsMap = this.state.roomData?.customPlayerStats || null;
+    const pool = toArray(this.state.roomData?.playersPool);
+    const unsoldPlayers = toArray(this.state.roomData?.unsoldPlayers);
+    const leaderboard = calculateTeamLeaderboard(teams, STARTING_PURSE_CR, customStatsMap);
+    const { expandedTeams, activeTab, syncMessage, editingPlayerId, statForm } = this.state;
 
     if (leaderboard.length === 0) {
       return (
@@ -154,234 +251,423 @@ class ResultsPage extends Component {
       : null;
 
     const myEntry = leaderboard.find((e) => String(e.teamId) === String(this.props.myTeamId));
+    const canSync = this.props.isHost || !this.props.roomCode || this.props.userEmail === 'admin@aplauction.com';
 
     return (
-      <div className="container animate-fade-in" style={{ maxWidth: '1240px', paddingBottom: '4rem' }}>
+      <div className="container animate-fade-in" style={{ maxWidth: '1280px', paddingBottom: '4rem' }}>
         {/* Header */}
-        <div className="text-center mb-8">
+        <div className="text-center mb-6">
           <div className="text-xs font-bold tracking-widest uppercase text-accent mb-2">
-            FINAL RESULTS &amp; DETERMINISTIC FANTASY SCORING
+            FINAL RESULTS &amp; FANTASY LEADERBOARD
           </div>
-          <h1 className="gradient-text text-4xl md:text-5xl font-black tracking-tight mb-3">
-            FANTASY LEADERBOARD
+          <h1 className="gradient-text text-4xl md:text-5xl font-black tracking-tight mb-2">
+            AUCTION COMPLETE
           </h1>
-          <p className="text-secondary text-sm md:text-md">
-            Scores calculated automatically from stored player statistics across both Main Auction (Sold) and Unsold Players Re-Auction (Re-Auctioned) purchases — no duplicates counted.
+          <p className="text-secondary text-xs md:text-sm max-w-2xl mx-auto">
+            Deterministic fantasy points calculated strictly from available real player statistics across Main Auction and Unsold Re-Auction purchases.
+            {this.state.roomData?.fantasyCalculatedAt && (
+              <span className="block text-accent mt-1">
+                Last synced: {new Date(this.state.roomData.fantasyCalculatedAt).toLocaleString()}
+              </span>
+            )}
           </p>
         </div>
 
-        {/* Download Actions Bar */}
-        <div className="glass p-5 mb-8 flex flex-wrap justify-center items-center gap-4">
+        {/* Excel Download Bar */}
+        <div className="glass p-4 mb-6 flex flex-wrap justify-center items-center gap-3">
           {myEntry && (
             <button
-              className="btn btn-primary px-6 py-3 text-xs font-black"
-              onClick={() => exportTeamExcel(myEntry, null, { totalTeams: leaderboard.length, roomCode: this.props.roomCode })}
+              className="btn btn-primary px-5 py-2.5 text-xs font-black"
+              onClick={() =>
+                exportTeamExcel(myEntry, null, {
+                  totalTeams: leaderboard.length,
+                  roomCode: this.props.roomCode,
+                  customStatsMap,
+                })
+              }
             >
               Download My Team Excel ({myEntry.teamName})
             </button>
           )}
           <button
-            className="btn btn-outline px-6 py-3 text-xs font-black"
-            onClick={() => exportAllTeamsExcel(teams, this.props.roomCode || 'SOLO', { startingPurse: STARTING_PURSE_CR })}
+            className="btn btn-outline px-5 py-2.5 text-xs font-black"
+            onClick={() =>
+              exportAllTeamsExcel(teams, this.props.roomCode || 'SOLO', {
+                startingPurse: STARTING_PURSE_CR,
+                customStatsMap,
+                playersPool: pool,
+                unsoldPlayers,
+              })
+            }
           >
-            Download All Teams Excel Workbook
+            Download Complete Admin Workbook (.xlsx)
           </button>
         </div>
 
-        {/* Champion & Auction Highlights */}
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-6 mb-10">
-          <div className="glass p-6 text-center" style={{ borderTop: '3px solid #d4af37' }}>
-            <div className="text-xs font-bold uppercase tracking-widest text-accent mb-2">Champion (Rank #1)</div>
-            <div className="text-2xl font-black text-white">{champion.teamName}</div>
-            <div className="text-xs text-secondary mb-2">Owner: {champion.ownerName}</div>
-            <div className="text-3xl font-black text-success">{champion.totalFantasyScore.toFixed(2)} <span className="text-xs text-secondary">PTS</span></div>
-          </div>
-
-          <div className="glass p-6 text-center" style={{ borderTop: '3px solid #00d084' }}>
-            <div className="text-xs font-bold uppercase tracking-widest text-success mb-2">Top Fantasy Player</div>
-            {topPlayer ? (
-              <>
-                <div className="text-2xl font-black text-white">{topPlayer.name}</div>
-                <div className="text-xs text-secondary mb-2">{topPlayer.role} · {topPlayer.teamName}</div>
-                <div className="text-3xl font-black text-success">{topPlayer.fantasyScore.toFixed(2)} <span className="text-xs text-secondary">PTS</span></div>
-              </>
-            ) : (
-              <div className="text-secondary text-sm">No players sold</div>
-            )}
-          </div>
-
-          <div className="glass p-6 text-center" style={{ borderTop: '3px solid #00529b' }}>
-            <div className="text-xs font-bold uppercase tracking-widest text-secondary mb-2">Highest Paid Player</div>
-            {highestPaid ? (
-              <>
-                <div className="text-2xl font-black text-white">{highestPaid.name}</div>
-                <div className="text-xs text-secondary mb-2">{highestPaid.role} · {highestPaid.teamName}</div>
-                <div className="text-3xl font-black text-accent">₹{Number(highestPaid.soldPrice || 0).toFixed(2)} <span className="text-xs text-secondary">Cr</span></div>
-              </>
-            ) : (
-              <div className="text-secondary text-sm">No players sold</div>
-            )}
-          </div>
+        {/* Tabs */}
+        <div className="workspace-tabs mb-6 justify-center">
+          <button
+            type="button"
+            className={`workspace-tab ${activeTab === 'leaderboard' ? 'active' : ''}`}
+            onClick={() => this.setState({ activeTab: 'leaderboard' })}
+          >
+            🏆 Fantasy Leaderboard
+          </button>
+          <button
+            type="button"
+            className={`workspace-tab ${activeTab === 'squads' ? 'active' : ''}`}
+            onClick={() => this.setState({ activeTab: 'squads' })}
+          >
+            🛡️ Final Squads
+          </button>
+          <button
+            type="button"
+            className={`workspace-tab ${activeTab === 'stats' ? 'active' : ''}`}
+            onClick={() => this.setState({ activeTab: 'stats' })}
+          >
+            📊 Auction Statistics
+          </button>
+          <button
+            type="button"
+            className={`workspace-tab ${activeTab === 'players' ? 'active' : ''}`}
+            onClick={() => this.setState({ activeTab: 'players' })}
+          >
+            🔍 Search Players
+          </button>
+          {canSync && (
+            <button
+              type="button"
+              className={`workspace-tab ${activeTab === 'sync' ? 'active' : ''}`}
+              onClick={() => this.setState({ activeTab: 'sync' })}
+            >
+              ⚙️ Admin Score Sync
+            </button>
+          )}
         </div>
 
-        {/* Ranked Leaderboard Cards */}
-        <div className="flex flex-col gap-6">
-          {leaderboard.map((entry) => {
-            const isMine = String(entry.teamId) === String(this.props.myTeamId);
-            const isExpanded = expandedTeams[entry.teamId] !== undefined ? expandedTeams[entry.teamId] : isMine || entry.rank === 1;
-            const rd = entry.roleDistribution;
+        {syncMessage && (
+          <div className="glass p-3 mb-5 text-center text-xs font-bold text-success border-success">
+            {syncMessage}
+          </div>
+        )}
 
-            return (
-              <div
-                key={entry.teamId}
-                className="glass p-6"
-                style={{
-                  borderLeft: `4px solid ${entry.rank === 1 ? '#d4af37' : entry.rank === 2 ? '#c0c0c0' : '#00529b'}`,
-                  borderColor: isMine ? '#d4af37' : undefined,
-                }}
+        {/* TAB: SQUADS */}
+        {activeTab === 'squads' && (
+          <TeamOwnerDashboard
+            teams={teams}
+            myTeamId={this.props.myTeamId}
+            roomCode={this.props.roomCode}
+            startingPurse={STARTING_PURSE_CR}
+            customStatsMap={customStatsMap}
+          />
+        )}
+
+        {/* TAB: STATS */}
+        {activeTab === 'stats' && (
+          <AuctionStatsPanel
+            teams={teams}
+            playersPool={pool}
+            unsoldPlayers={unsoldPlayers}
+            startingPurse={STARTING_PURSE_CR}
+          />
+        )}
+
+        {/* TAB: SEARCH PLAYERS */}
+        {activeTab === 'players' && (
+          <PlayerExplorer
+            playersPool={pool.length > 0 ? pool : allPlayers}
+            teams={teams}
+            unsoldPlayers={unsoldPlayers}
+            playerBidHistory={this.state.roomData?.playerBidHistory || {}}
+          />
+        )}
+
+        {/* TAB: ADMIN SCORE SYNC */}
+        {activeTab === 'sync' && canSync && (
+          <div className="glass p-6 animate-fade-in">
+            <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4 mb-5">
+              <div>
+                <h2 className="text-xl font-black text-accent uppercase tracking-widest">
+                  Admin Fantasy Scoring Sync
+                </h2>
+                <p className="text-xs text-secondary mt-1">
+                  Enter verified actual match statistics for purchased players (no invented data). Save edits and click sync to update all team owners.
+                </p>
+              </div>
+              <button
+                type="button"
+                className="btn btn-primary text-xs py-2.5 px-5 font-black"
+                onClick={this.handleSyncLeaderboard}
               >
-                {/* Team Summary Row */}
-                <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
-                  <div className="flex items-center gap-4">
-                    <div
-                      className="flex items-center justify-center font-black text-2xl rounded-full"
-                      style={{
-                        width: '54px',
-                        height: '54px',
-                        flexShrink: 0,
-                        background: entry.rank === 1 ? 'rgba(212,175,55,0.2)' : 'rgba(255,255,255,0.06)',
-                        color: entry.rank === 1 ? '#d4af37' : '#ffffff',
-                        border: `2px solid ${entry.rank === 1 ? '#d4af37' : 'rgba(255,255,255,0.15)'}`,
-                      }}
-                    >
-                      #{entry.rank}
-                    </div>
-                    <div>
-                      <h2 className="text-2xl font-black text-white flex items-center gap-2 flex-wrap">
-                        {entry.teamName}
-                        {isMine && (
-                          <span className="text-xs px-2 py-0.5 rounded font-bold" style={{ background: '#d4af37', color: '#050508' }}>
-                            YOUR TEAM
-                          </span>
-                        )}
-                      </h2>
-                      <div className="text-xs text-secondary mt-1">
-                        Owner: <strong className="text-white">{entry.ownerName}</strong> · Squad: <strong className="text-white">{entry.totalPlayers}</strong> players ({entry.mainAuctionCount} Sold, {entry.reAuctionCount} Re-Auctioned)
-                      </div>
-                      <div className="flex flex-wrap gap-2 mt-2 text-xs text-secondary">
-                        <span>BAT: <strong className="text-white">{rd.batsmen}</strong></span>
-                        <span>WK: <strong className="text-white">{rd.wicketkeepers}</strong></span>
-                        <span>AR: <strong className="text-white">{rd.allRounders}</strong></span>
-                        <span>BOWL: <strong className="text-white">{rd.bowlers}</strong></span>
-                        <span>·</span>
-                        <span>IND: <strong className="text-white">{rd.indian}</strong></span>
-                        <span>OS: <strong className="text-white">{rd.overseas}</strong></span>
-                      </div>
-                    </div>
-                  </div>
+                ↻ Recalculate &amp; Sync Leaderboard
+              </button>
+            </div>
 
-                  <div className="flex flex-wrap items-center gap-6">
-                    <div className="text-right">
-                      <div className="text-xs text-secondary uppercase font-bold">Spent / Left</div>
-                      <div className="text-sm font-bold text-white">
-                        ₹{entry.amountSpent.toFixed(2)} Cr / <span className="text-accent">₹{entry.remainingPurse.toFixed(2)} Cr</span>
-                      </div>
-                    </div>
-                    <div className="text-right">
-                      <div className="text-xs text-secondary uppercase font-bold">Total Fantasy Score</div>
-                      <div className="text-3xl font-black text-success">{entry.totalFantasyScore.toFixed(2)}</div>
-                    </div>
-                  </div>
+            <div style={{ overflowX: 'auto' }}>
+              <table className="explorer-table">
+                <thead>
+                  <tr>
+                    <th>Player</th>
+                    <th>Team</th>
+                    <th className="text-center">Matches</th>
+                    <th className="text-center">Runs</th>
+                    <th className="text-center">SR</th>
+                    <th className="text-center">Wkts</th>
+                    <th className="text-center">Eco</th>
+                    <th className="text-right">Pts</th>
+                    <th className="text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {allPlayers
+                    .slice()
+                    .sort((a, b) => a.name.localeCompare(b.name))
+                    .map((p) => {
+                      const isEditing = editingPlayerId === p.id;
+                      const b = p.fantasyBreakdown || {};
+                      return (
+                        <tr key={`${p.teamName}_${p.id}`}>
+                          <td className="font-bold text-white text-xs">{p.name}</td>
+                          <td className="text-xs text-secondary">{p.teamName}</td>
+                          <td className="text-center text-xs">
+                            {isEditing ? (
+                              <input type="number" min="0" className="stat-mini-input" value={statForm.matches} onChange={(e) => this.setState({ statForm: { ...statForm, matches: e.target.value } })} />
+                            ) : (b.matches || 0)}
+                          </td>
+                          <td className="text-center text-xs">
+                            {isEditing ? (
+                              <input type="number" min="0" className="stat-mini-input" value={statForm.runs} onChange={(e) => this.setState({ statForm: { ...statForm, runs: e.target.value } })} />
+                            ) : (p.stats?.runs || 0)}
+                          </td>
+                          <td className="text-center text-xs">
+                            {isEditing ? (
+                              <input type="number" min="0" step="0.1" className="stat-mini-input" value={statForm.strikeRate} onChange={(e) => this.setState({ statForm: { ...statForm, strikeRate: e.target.value } })} />
+                            ) : (p.stats?.strikeRate || 0)}
+                          </td>
+                          <td className="text-center text-xs">
+                            {isEditing ? (
+                              <input type="number" min="0" className="stat-mini-input" value={statForm.wickets} onChange={(e) => this.setState({ statForm: { ...statForm, wickets: e.target.value } })} />
+                            ) : (p.stats?.wickets || 0)}
+                          </td>
+                          <td className="text-center text-xs">
+                            {isEditing ? (
+                              <input type="number" min="0" step="0.1" className="stat-mini-input" value={statForm.economy} onChange={(e) => this.setState({ statForm: { ...statForm, economy: e.target.value } })} />
+                            ) : (p.stats?.economy || 0)}
+                          </td>
+                          <td className="text-right font-black text-success text-xs">{p.fantasyScore.toFixed(2)}</td>
+                          <td className="text-right">
+                            {isEditing ? (
+                              <div className="flex gap-1 justify-end">
+                                <button type="button" className="btn-xs-primary" onClick={() => this.handleSavePlayerStats(p)}>Save</button>
+                                <button type="button" className="btn-xs-outline" onClick={() => this.setState({ editingPlayerId: null })}>Cancel</button>
+                              </div>
+                            ) : (
+                              <button type="button" className="btn-xs-outline" onClick={() => this.handleOpenStatEditor(p)}>Edit Stats</button>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {/* TAB: LEADERBOARD */}
+        {activeTab === 'leaderboard' && (
+          <>
+            {/* Highlights */}
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-5 mb-8">
+              <div className="glass p-5 text-center" style={{ borderTop: '3px solid #d4af37' }}>
+                <div className="text-[10px] font-bold uppercase tracking-widest text-accent mb-1">Champion (Rank #1)</div>
+                <div className="text-2xl font-black text-white">{champion.teamName}</div>
+                <div className="text-xs text-secondary mb-2">Owner: {champion.ownerName}</div>
+                <div className="text-3xl font-black text-success">
+                  {champion.totalFantasyScore.toFixed(2)} <span className="text-xs text-secondary">PTS</span>
                 </div>
+              </div>
 
-                {/* Action buttons row */}
-                <div className="flex flex-wrap gap-3 mt-4 pt-4" style={{ borderTop: '1px solid rgba(255,255,255,0.08)' }}>
-                  <button
-                    className="btn btn-outline text-xs py-2 px-4"
-                    onClick={() => this.toggleExpand(entry.teamId)}
-                  >
-                    {isExpanded ? 'Hide Player Breakdown' : `Show Player Breakdown (${entry.totalPlayers})`}
-                  </button>
-                  <button
-                    className="btn btn-primary text-xs py-2 px-4"
-                    onClick={() => exportTeamExcel(entry, null, { totalTeams: leaderboard.length, roomCode: this.props.roomCode })}
-                  >
-                    Download Excel ({entry.teamName})
-                  </button>
-                </div>
-
-                {/* Individual Player Fantasy Scores Table */}
-                {isExpanded && (
-                  <div className="mt-4" style={{ overflowX: 'auto' }}>
-                    {entry.players.length === 0 ? (
-                      <div className="text-secondary text-sm italic py-4 text-center">No players purchased by this team.</div>
-                    ) : (
-                      <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.85rem' }}>
-                        <thead>
-                          <tr style={{ borderBottom: '1px solid rgba(212,175,55,0.35)', textAlign: 'left', color: '#d4af37' }}>
-                            <th style={{ padding: '10px 8px' }}>Player</th>
-                            <th style={{ padding: '10px 8px' }}>Role</th>
-                            <th style={{ padding: '10px 8px' }}>IPL Team / Country</th>
-                            <th style={{ padding: '10px 8px', textAlign: 'right' }}>Base</th>
-                            <th style={{ padding: '10px 8px', textAlign: 'right' }}>Paid</th>
-                            <th style={{ padding: '10px 8px', textAlign: 'center' }}>Status</th>
-                            <th style={{ padding: '10px 8px', textAlign: 'right' }}>Fantasy Pts</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {entry.players
-                            .slice()
-                            .sort((a, b) => b.fantasyScore - a.fantasyScore)
-                            .map((p) => (
-                              <tr key={p.id} style={{ borderBottom: '1px solid rgba(255,255,255,0.06)' }}>
-                                <td style={{ padding: '9px 8px', fontWeight: 700, color: '#fff' }}>{p.name}</td>
-                                <td style={{ padding: '9px 8px', color: '#a0aaba' }}>{p.role}</td>
-                                <td style={{ padding: '9px 8px', color: '#a0aaba' }}>
-                                  {p.iplTeam || '-'} · {p.country || 'India'}
-                                </td>
-                                <td style={{ padding: '9px 8px', textAlign: 'right', color: '#a0aaba' }}>
-                                  ₹{Number(p.basePrice || 0.25).toFixed(2)} Cr
-                                </td>
-                                <td style={{ padding: '9px 8px', textAlign: 'right', color: '#d4af37', fontWeight: 700 }}>
-                                  ₹{Number(p.soldPrice || 0).toFixed(2)} Cr
-                                </td>
-                                <td style={{ padding: '9px 8px', textAlign: 'center' }}>
-                                  <span
-                                    style={{
-                                      fontSize: '0.7rem',
-                                      fontWeight: 700,
-                                      padding: '3px 8px',
-                                      borderRadius: '999px',
-                                      background: p.auctionStatus === 'Re-Auctioned' ? 'rgba(0,82,155,0.35)' : 'rgba(0,208,132,0.18)',
-                                      color: p.auctionStatus === 'Re-Auctioned' ? '#8cc6ff' : '#00d084',
-                                    }}
-                                  >
-                                    {p.auctionStatus}
-                                  </span>
-                                </td>
-                                <td style={{ padding: '9px 8px', textAlign: 'right', fontWeight: 900, color: p.fantasyScore > 0 ? '#00d084' : '#a0aaba' }}>
-                                  {p.fantasyScore.toFixed(2)}
-                                  {!p.fantasyBreakdown?.hasStats && (
-                                    <span className="text-xs text-secondary font-medium ml-1" title="No stored match stats for this player">
-                                      (no stats)
-                                    </span>
-                                  )}
-                                </td>
-                              </tr>
-                            ))}
-                        </tbody>
-                      </table>
-                    )}
-                  </div>
+              <div className="glass p-5 text-center" style={{ borderTop: '3px solid #00d084' }}>
+                <div className="text-[10px] font-bold uppercase tracking-widest text-success mb-1">Top Fantasy Player</div>
+                {topPlayer ? (
+                  <>
+                    <div className="text-2xl font-black text-white">{topPlayer.name}</div>
+                    <div className="text-xs text-secondary mb-2">{topPlayer.role} · {topPlayer.teamName}</div>
+                    <div className="text-3xl font-black text-success">
+                      {topPlayer.fantasyScore.toFixed(2)} <span className="text-xs text-secondary">PTS</span>
+                    </div>
+                  </>
+                ) : (
+                  <div className="text-secondary text-sm">No players sold</div>
                 )}
               </div>
-            );
-          })}
-        </div>
 
-        {/* Bottom CTA */}
-        <div className="text-center mt-12">
-          <button className="btn btn-outline px-10 py-4 text-md" onClick={() => this.props.setView('modeSelect')}>
+              <div className="glass p-5 text-center" style={{ borderTop: '3px solid #00529b' }}>
+                <div className="text-[10px] font-bold uppercase tracking-widest text-secondary mb-1">Most Expensive Player</div>
+                {highestPaid ? (
+                  <>
+                    <div className="text-2xl font-black text-white">{highestPaid.name}</div>
+                    <div className="text-xs text-secondary mb-2">{highestPaid.role} · {highestPaid.teamName}</div>
+                    <div className="text-3xl font-black text-accent">{formatINR(highestPaid.soldPrice)}</div>
+                  </>
+                ) : (
+                  <div className="text-secondary text-sm">No players sold</div>
+                )}
+              </div>
+            </div>
+
+            {/* Compact Leaderboard Standings Table */}
+            <div className="glass p-5 mb-6" style={{ overflowX: 'auto' }}>
+              <h2 className="text-sm font-black text-accent uppercase tracking-widest mb-3">
+                Team Standings (Highest to Lowest)
+              </h2>
+              <table className="explorer-table">
+                <thead>
+                  <tr>
+                    <th className="text-center">Rank</th>
+                    <th>Team</th>
+                    <th>Owner</th>
+                    <th className="text-center">Squad</th>
+                    <th className="text-right">Spent</th>
+                    <th className="text-right">Remaining</th>
+                    <th className="text-right">Total Points</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {leaderboard.map((entry) => (
+                    <tr key={entry.teamId}>
+                      <td className="text-center font-black text-accent">#{entry.rank}</td>
+                      <td className="font-bold text-white">
+                        {entry.teamName}{' '}
+                        {String(entry.teamId) === String(this.props.myTeamId) && (
+                          <span className="mini-tag mini-tag--gold">YOU</span>
+                        )}
+                      </td>
+                      <td className="text-secondary text-xs">{entry.ownerName}</td>
+                      <td className="text-center text-xs">{entry.totalPlayers}</td>
+                      <td className="text-right text-xs text-danger">{formatINR(entry.amountSpent)}</td>
+                      <td className="text-right text-xs text-accent">{formatINR(entry.remainingPurse)}</td>
+                      <td className="text-right font-black text-success text-base">{entry.totalFantasyScore.toFixed(2)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            {/* Detailed Team Cards */}
+            <div className="flex flex-col gap-5">
+              {leaderboard.map((entry) => {
+                const isMine = String(entry.teamId) === String(this.props.myTeamId);
+                const isExpanded = expandedTeams[entry.teamId] !== undefined ? expandedTeams[entry.teamId] : isMine || entry.rank === 1;
+                const rd = entry.roleDistribution;
+
+                return (
+                  <div
+                    key={entry.teamId}
+                    className="glass p-5"
+                    style={{
+                      borderLeft: `4px solid ${entry.rank === 1 ? '#d4af37' : entry.rank === 2 ? '#c0c0c0' : '#00529b'}`,
+                    }}
+                  >
+                    <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
+                      <div>
+                        <h3 className="text-2xl font-black text-white flex items-center gap-2 flex-wrap">
+                          <span className="text-accent">#{entry.rank}</span> {entry.teamName}
+                          {isMine && <span className="mini-tag mini-tag--gold">YOUR TEAM</span>}
+                        </h3>
+                        <div className="text-xs text-secondary mt-1">
+                          Owner: <strong className="text-white">{entry.ownerName}</strong> · {entry.totalPlayers} players ({entry.mainAuctionCount} Sold, {entry.reAuctionCount} Re-Auctioned) · BAT {rd.batsmen} / WK {rd.wicketkeepers} / AR {rd.allRounders} / BOWL {rd.bowlers} · IND {rd.indian} / OS {rd.overseas}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-5">
+                        <div className="text-right">
+                          <div className="text-[10px] text-secondary uppercase font-bold">Spent / Left</div>
+                          <div className="text-xs font-bold text-white">
+                            {formatINR(entry.amountSpent)} / <span className="text-accent">{formatINR(entry.remainingPurse)}</span>
+                          </div>
+                        </div>
+                        <div className="text-right">
+                          <div className="text-[10px] text-secondary uppercase font-bold">Total Points</div>
+                          <div className="text-3xl font-black text-success">{entry.totalFantasyScore.toFixed(2)}</div>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap gap-2 mt-4 pt-3 border-t border-white/10">
+                      <button type="button" className="btn-xs-outline" onClick={() => this.toggleExpand(entry.teamId)}>
+                        {isExpanded ? 'Hide Player Breakdown' : `Show Player Breakdown (${entry.totalPlayers})`}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-xs-primary"
+                        onClick={() =>
+                          exportTeamExcel(entry, null, {
+                            totalTeams: leaderboard.length,
+                            roomCode: this.props.roomCode,
+                            customStatsMap,
+                          })
+                        }
+                      >
+                        Download {entry.teamName} Excel
+                      </button>
+                    </div>
+
+                    {isExpanded && (
+                      <div className="mt-4" style={{ overflowX: 'auto' }}>
+                        <table className="explorer-table">
+                          <thead>
+                            <tr>
+                              <th>Player</th>
+                              <th>Role</th>
+                              <th>Franchise / Country</th>
+                              <th className="text-right">Paid</th>
+                              <th className="text-center">Status</th>
+                              <th className="text-right">Bat Pts</th>
+                              <th className="text-right">Bowl Pts</th>
+                              <th className="text-right">Total Pts</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {entry.players
+                              .slice()
+                              .sort((a, b) => b.fantasyScore - a.fantasyScore)
+                              .map((p) => {
+                                const b = p.fantasyBreakdown || {};
+                                return (
+                                  <tr key={p.id}>
+                                    <td className="font-bold text-white text-xs">{p.name}</td>
+                                    <td className="text-xs text-secondary">{p.role}</td>
+                                    <td className="text-xs text-secondary">{p.iplTeam || '-'} · {p.country || 'India'}</td>
+                                    <td className="text-right text-xs text-accent font-bold">{formatINR(p.soldPrice)}</td>
+                                    <td className="text-center">
+                                      <span className={`mini-tag ${p.auctionStatus === 'Re-Auctioned' ? 'mini-tag--purple' : 'mini-tag--green'}`}>
+                                        {p.auctionStatus}
+                                      </span>
+                                    </td>
+                                    <td className="text-right text-xs text-secondary">{(b.battingPoints || 0).toFixed(2)}</td>
+                                    <td className="text-right text-xs text-secondary">{(b.bowlingPoints || 0).toFixed(2)}</td>
+                                    <td className="text-right font-black text-success text-xs">
+                                      {p.fantasyScore.toFixed(2)}
+                                      {!b.hasStats && <span className="text-[10px] text-secondary ml-1">(no stats)</span>}
+                                      {p.hasCustomStats && <span className="text-[10px] text-accent ml-1">★</span>}
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </>
+        )}
+
+        <div className="text-center mt-10">
+          <button className="btn btn-outline px-10 py-3 text-sm" onClick={() => this.props.setView('modeSelect')}>
             Start New Auction
           </button>
         </div>

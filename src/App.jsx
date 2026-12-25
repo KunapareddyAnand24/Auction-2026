@@ -380,6 +380,7 @@ class App extends Component {
     this.state = {
       view: 'landing',
       user: null,
+      userUid: null,
       email: null,
       authLoading: true,
       roomCode: null,
@@ -387,6 +388,8 @@ class App extends Component {
       teams: [],
       myTeamId: null,
       isHost: false,
+      isSpectator: false,
+      pendingInviteCode: '',
       gameMode: null, // 'computer', 'multiplayer', 'quick'
       history: ['landing'],
       historyIndex: 0,
@@ -396,14 +399,33 @@ class App extends Component {
 
     // Session persistence key
     this.SESSION_KEY = 'apl_session';
+    this.INVITE_KEY = 'apl_pending_invite';
   }
 
   componentDidMount() {
+    // Capture shareable invite link ?room=CODE
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const inviteCode = (params.get('room') || '').trim().toUpperCase();
+      if (inviteCode) {
+        sessionStorage.setItem(this.INVITE_KEY, inviteCode);
+        this.setState({ pendingInviteCode: inviteCode });
+      } else {
+        const storedInvite = sessionStorage.getItem(this.INVITE_KEY);
+        if (storedInvite) {
+          this.setState({ pendingInviteCode: storedInvite });
+        }
+      }
+    } catch {
+      // ignore URL parsing failure
+    }
+
     if (auth) {
       this.authListener = onAuthStateChanged(auth, async (user) => {
         if (user) {
           this.setState({
             user: user.displayName || user.email || 'Guest Manager',
+            userUid: user.uid || null,
             email: user.email,
             authLoading: false
           });
@@ -423,6 +445,18 @@ class App extends Component {
             }).catch(err => console.error("Error fetching user doc", err));
           }
 
+          // If user arrived via invite link, open Join Room directly
+          let inviteCode = '';
+          try {
+            inviteCode = sessionStorage.getItem(this.INVITE_KEY) || '';
+          } catch {
+            inviteCode = '';
+          }
+          if (inviteCode) {
+            this.setState({ pendingInviteCode: inviteCode, view: 'room', gameMode: 'multiplayer' });
+            return;
+          }
+
           // Try to restore session from localStorage
           const restored = await this.tryRestoreSession();
 
@@ -433,10 +467,12 @@ class App extends Component {
         } else {
           this.setState({
             user: null,
+            userUid: null,
+            email: null,
             authLoading: false
           });
 
-          if (this.state.view !== 'landing') {
+          if (this.state.view !== 'landing' && this.state.view !== 'login') {
             this.setState({ view: 'landing' });
           }
         }
@@ -476,12 +512,12 @@ class App extends Component {
           this.setState({ players: playersData.slice(0, data.maxPlayers) });
         }
 
-        // Auto-navigate based on room status
-        if (data.status === 'active' || data.status === 'waiting') {
-          if (this.state.view === 'room') {
+        // Auto-navigate based on room status (only advance when auction starts)
+        if (data.status === 'active') {
+          if (this.state.view === 'room' || this.state.view === 'rules') {
             this.setState({ view: 'auction' });
           }
-        } else if (data.status === 'unsoldAuction' || data.status === 'transfer') {
+        } else if (data.status === 'unsoldAuction') {
           if (this.state.view === 'auction' || this.state.view === 'room') {
             this.setState({ view: 'unsoldAuction' });
           }
@@ -531,16 +567,27 @@ class App extends Component {
   setTeams = (teams) => this.setState({ teams });
   setMyTeamId = (teamId) => this.setState({ myTeamId: teamId });
   setIsHost = (val) => this.setState({ isHost: val });
+  setIsSpectator = (val) => this.setState({ isSpectator: !!val });
   setGameMode = (mode) => this.setState({ gameMode: mode });
+  clearPendingInvite = () => {
+    try {
+      sessionStorage.removeItem(this.INVITE_KEY);
+      if (window.location.search.includes('room=')) {
+        window.history.replaceState({}, document.title, window.location.pathname);
+      }
+    } catch {
+      // ignore
+    }
+    this.setState({ pendingInviteCode: '' });
+  };
 
   // --- Session Persistence ---
   saveSession = () => {
-    const { roomCode, myTeamId, isHost, gameMode } = this.state;
+    const { roomCode, myTeamId, isHost, isSpectator, gameMode } = this.state;
     if (roomCode) {
-      const session = { roomCode, myTeamId, isHost, gameMode, savedAt: Date.now() };
+      const session = { roomCode, myTeamId, isHost, isSpectator: !!isSpectator, gameMode, savedAt: Date.now() };
       try {
         localStorage.setItem(this.SESSION_KEY, JSON.stringify(session));
-        console.log('Session saved:', session);
       } catch (e) {
         console.error('Failed to save session:', e);
       }
@@ -588,18 +635,22 @@ class App extends Component {
         return false;
       }
 
-      // Validate user's team still exists
-      const teamExists = roomData.teams && roomData.teams.some(t => t.id === session.myTeamId);
-      if (!teamExists) {
-        this.clearSession();
-        return false;
+      // Validate user's team still exists (skip team check for spectators)
+      const isSpectator = !!session.isSpectator;
+      if (!isSpectator) {
+        const teamExists = roomData.teams && roomData.teams.some(t => String(t.id) === String(session.myTeamId));
+        if (!teamExists) {
+          this.clearSession();
+          return false;
+        }
       }
 
       // Restore state
       this.setState({
         roomCode: session.roomCode,
-        myTeamId: session.myTeamId,
-        isHost: session.isHost,
+        myTeamId: isSpectator ? null : session.myTeamId,
+        isHost: !!session.isHost && !isSpectator,
+        isSpectator,
         gameMode: session.gameMode || 'multiplayer',
         teams: roomData.teams || [],
       });
@@ -608,7 +659,7 @@ class App extends Component {
       const status = roomData.status;
       if (status === 'active' || status === 'waiting') {
         this.setState({ view: 'auction' });
-      } else if (status === 'unsoldAuction' || status === 'transfer') {
+      } else if (status === 'unsoldAuction') {
         this.setState({ view: 'unsoldAuction' });
       } else if (status === 'selection' || status === 'finished') {
         this.setState({ view: 'results' });
@@ -651,11 +702,17 @@ class App extends Component {
         return (
           <RoomPage
             userName={this.state.user}
+            userUid={this.state.userUid}
+            userEmail={this.state.email}
+            pendingInviteCode={this.state.pendingInviteCode}
+            clearPendingInvite={this.clearPendingInvite}
+            roomCode={this.state.roomCode}
             setView={this.setView}
             setRoomCode={this.setRoomCode}
             setTeams={this.setTeams}
             setMyTeamId={this.setMyTeamId}
             setIsHost={this.setIsHost}
+            setIsSpectator={this.setIsSpectator}
             teams={teams}
           />
         );
@@ -687,6 +744,10 @@ class App extends Component {
             roomCode={roomCode}
             myTeamId={this.state.myTeamId}
             isHost={this.state.isHost}
+            isSpectator={this.state.isSpectator}
+            userName={this.state.user}
+            userUid={this.state.userUid}
+            userEmail={this.state.email}
             setView={this.setView}
           />
         );
@@ -697,6 +758,10 @@ class App extends Component {
             teams={teams}
             myTeamId={this.state.myTeamId}
             isHost={this.state.isHost}
+            isSpectator={this.state.isSpectator}
+            userName={this.state.user}
+            userUid={this.state.userUid}
+            userEmail={this.state.email}
             setTeams={this.setTeams}
             setView={this.setView}
           />
@@ -709,6 +774,10 @@ class App extends Component {
             teams={teams}
             myTeamId={this.state.myTeamId}
             isHost={this.state.isHost}
+            isSpectator={this.state.isSpectator}
+            userName={this.state.user}
+            userUid={this.state.userUid}
+            userEmail={this.state.email}
             setView={this.setView}
           />
         );
